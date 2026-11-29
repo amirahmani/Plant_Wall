@@ -1,5 +1,6 @@
-//! Sends trace lines out of USART2 (PA2) -> ST-LINK -> USB serial on the PC
-//! (/dev/ttyACM0 on Linux), without slowing the 10 ms loop down.
+//! Sends trace lines out of USART2 TX (PA2) -> a 3.3V USB-serial adapter -> the PC
+//! (/dev/ttyUSB0 on Linux), without slowing the 10 ms loop down.
+//! The Black Pill has no ST-LINK serial port, so the adapter is needed to record it.
 //!
 //! The main loop hands over whole lines with `send()`: they are copied into a
 //! queue in a few microseconds. The USART2 interrupt then sends the queue one byte at a

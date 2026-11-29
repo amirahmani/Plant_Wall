@@ -3,7 +3,7 @@
 //! This is the measurement counterpart to params.dcm (like an A2L file): each
 //! signal is declared once here, with its name, type and unit, in the group
 //! for its sample rate. The firmware fills these structs and sends them over
-//! the ST-LINK USB serial port; `tools/trace_record.py` saves them as CSV.
+//! a USB-serial adapter on PA2; `tools/trace_record.py` saves them as CSV.
 //!
 //! # To add a signal
 //! 1. Add a line to the group with the right sample rate, e.g.

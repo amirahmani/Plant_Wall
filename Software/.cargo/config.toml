@@ -1,5 +1,5 @@
 [target.thumbv7em-none-eabihf]
-runner = "probe-rs run --chip STM32F446RETx"
+runner = "probe-rs run --chip STM32F411CE"
 rustflags = [
   # `flip-link` moves stack at the end of flash
   #"-C", "linker=flip-link",
@@ -11,7 +11,7 @@ rustflags = [
 ]
 
 [build]
-target = "thumbv7em-none-eabihf"   # Cortex-M4F with FPU (F446RE)
+target = "thumbv7em-none-eabihf"   # Cortex-M4F with FPU (STM32F411CEU6)
 
 [env]
 DEFMT_LOG = "info"

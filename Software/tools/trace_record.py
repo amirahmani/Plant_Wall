@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Record the plant wall signal trace from the ST-LINK USB serial port.
+"""Record the plant wall signal trace from a USB-serial adapter on PA2.
 
 Saves a session folder, e.g. logs/2026-11-23_14-05-12/, containing:
   F_10ms.csv     fast inputs      (joystick, button, level switch, flow pulses)
@@ -12,8 +12,8 @@ script never needs changing when signals are added to signals.rs.
 Each CSV row: pc_time (Unix seconds on this PC), t_ms (board time), values...
 
 Usage:
-  python3 tools/trace_record.py                       # /dev/ttyACM0, until Ctrl+C
-  python3 tools/trace_record.py --port /dev/ttyACM1
+  python3 tools/trace_record.py                       # /dev/ttyUSB0, until Ctrl+C
+  python3 tools/trace_record.py --port /dev/ttyUSB1
   python3 tools/trace_record.py --minutes 30          # stop on its own
   python3 tools/trace_record.py --replay logs/<session>/raw.log   # rebuild CSVs
 
@@ -145,7 +145,7 @@ def record_serial(args):
             msg += ("\nYour user needs to be in the 'dialout' group:"
                     "\n  sudo usermod -aG dialout $USER     (then log out and back in)")
         elif "No such file" in str(e):
-            msg += "\nIs the Nucleo plugged in? Check `ls /dev/ttyACM*`."
+            msg += "\nIs the USB-serial adapter plugged in? Check `ls /dev/ttyUSB*`."
         sys.exit(msg)
 
     out = new_session_dir(args.out)
@@ -197,7 +197,7 @@ def replay(args):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--port", default="/dev/ttyACM0", help="serial port (default /dev/ttyACM0)")
+    p.add_argument("--port", default="/dev/ttyUSB0", help="serial port (default /dev/ttyUSB0)")
     p.add_argument("--baud", type=int, default=BAUD, help=f"default {BAUD}")
     p.add_argument("--out", default="logs", help="folder for session folders (default ./logs)")
     p.add_argument("--minutes", type=float, help="stop after this many minutes")

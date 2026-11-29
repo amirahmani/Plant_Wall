@@ -2,25 +2,64 @@
 
 /*
 Hardware setup:
-  STM32F446RE Nucleo board
-    VCC 3.3V
+  STM32F411CEU6 "Black Pill" (WeAct MiniF4): 512K flash, 128K RAM, 25 MHz crystal
+    VCC 3.3V (onboard regulator, fed from USB-C or the 5V pin)
+  Flashed over SWD with an ST-LINK (4-pin header at the end of the board:
+  3V3, SWDIO, SWCLK, GND): `cargo run --release`
+
+  Board pins, top side up (chips facing you), USB-C connector at the top.
+  The labels are printed next to each pin on the board; go by those.
+
+        LEFT side                                  RIGHT side
+   B12  Valve R1 P1                           VB   VBAT (not used)
+   B13  Valve R1 P2                           C13  LED HMI (active LOW, also the onboard LED)
+   B14  Valve R1 P3                           C14  32.768 kHz crystal - do not use
+   B15  Valve R2 P1                           C15  32.768 kHz crystal - do not use
+   A8   Flow meter signal (5V OK)             R    NRST (reset)
+   A9   Valve R2 P2                           A0   Joystick X (analog)
+   A10  Valve R2 P3                           A1   Joystick Y (analog)
+   A11  USB D-  (free, keep for USB)          A2   Trace TX (USART2) -> USB-serial RX
+   A12  USB D+  (free, keep for USB)          A3   Light R2 P1
+   A15  Joystick button                       A4   Moisture sensor 0, R1 P1 (analog)
+   B3   Pump / motor                          A5   Moisture sensor 1, R1 P2 (analog)
+   B4   Water level switch                    A6   Moisture sensor 2, R1 P3 (analog)
+   B5   Light R1 P1                           A7   Moisture sensor 3, R2 P1 (analog)
+   B6   Light R1 P2                           B0   Moisture sensor 4, R2 P2 (analog)
+   B7   Light R1 P3                           B1   Moisture sensor 5, R2 P3 (analog)
+   B8   LCD SCL (I2C1)                        B2   Light R2 P2 (BOOT1, 10k to GND on board)
+   B9   LCD SDA (I2C1)                        B10  Light R2 P3
+   5V                                         3V3
+   GND                                        GND
+   3V3                                        5V
+
+  Every pin is used except A11/A12 (USB) and C14/C15 (crystal).
+  Analog-capable pins on this chip: A0-A7, B0, B1 only. The analog pins are NOT
+  5V tolerant; A8 and B3-B9, B12-B15 are.
+  A15 and B4 are pulled up by the chip from reset until the firmware starts
+  (JTAG pins), so they carry the two inputs. An output there would switch its
+  MOSFET on at every power-up.
 ----------------------------------------------------------------------
 
 HMI:
 
 Joystick
-  - Joystick X connected to PA0 / Arduino A0
-  - Joystick Y connected to PA1 / Arduino A1
-  - Button connected to PA10 (internal pull-up) / Arduino D2
+  - Joystick X connected to A0. The board's KEY button is also on A0,
+    so pressing KEY acts like joystick left (back).
+  - Joystick Y connected to A1
+  - Button connected to A15 (internal pull-up), pulls to GND when pressed
   - 3.3V input
 LED's
-  - LED HMI (red, on the case) connected to PB5 / Arduino D4
+  - LED HMI (red, on the case) connected to C13, together with the onboard LED.
+    C13 is active LOW and can only sink 3 mA: wire 3V3 -> 2.2k -> LED -> C13.
       fast flash (2 Hz) = severity 1-2 fault (e.g. NO FLOW, LOW WATER),
       slow blink (0.5 Hz) = severity 3 fault (e.g. NOT WET), off otherwise
 LCD - I2C 16x2
-  - SCL connected to PB8 / Arduino D15
-  - SDA connected to PB9 / Arduino D14
-  - 5V input
+  - SCL connected to B8
+  - SDA connected to B9
+  - 5V input (the backpack's pull-ups to 5V are fine: B8/B9 are 5V tolerant)
+Signal trace
+  - A2 (USART2 TX) to the RX pin of a 3.3V USB-serial adapter (CP2102, CH340, FTDI),
+    GND to GND. 230400 baud, see tools/README.md. Optional.
 ----------------------------------------------------------------------
 
 Control Loop:
@@ -34,40 +73,38 @@ Moisture sensors (capacitive v1.2/v2.0, AOUT pin, VCC straight to 5V, always pow
   The ADC pins are NOT 5V tolerant: AOUT must stay below 3.3V. Boards with the
   onboard 3.3V regulator (662K) are fine; otherwise use a 10k/20k divider per
   input (its 20k to GND then also acts as the pull-down).
-  - Sensor 0 (Row 1 Plant 1) connected to PA4 / Arduino A2
-  - Sensor 1 (Row 1 Plant 2) connected to PB0 / Arduino A3
-  - Sensor 2 (Row 1 Plant 3) connected to PC1 / Arduino A4
-  - Sensor 3 (Row 2 Plant 1) connected to PC0 / Arduino A5
-  - Sensor 4 (Row 2 Plant 2) connected to PB1 (Morpho CN10)
-  - Sensor 5 (Row 2 Plant 3) connected to PC2 (Morpho CN7)
-  - Spare analog pins: PC3, PC4, PC5, PA5.
-    PA2/PA3 are the ST-LINK USB serial, keep them free.
+  - Sensor 0 (Row 1 Plant 1) connected to A4
+  - Sensor 1 (Row 1 Plant 2) connected to A5
+  - Sensor 2 (Row 1 Plant 3) connected to A6
+  - Sensor 3 (Row 2 Plant 1) connected to A7
+  - Sensor 4 (Row 2 Plant 2) connected to B0
+  - Sensor 5 (Row 2 Plant 3) connected to B1
 Flow meter - hall effect, 5V powered
-  - Signal connected to PC8 (10kOhm pull up connected from Analog to 5V)
+  - Signal connected to A8 (10kOhm pull up from the signal to 5V; A8 is 5V tolerant)
   - 5V input
 Valves (GPIO out, HIGH = open)
-  - Valve Row 1 Plant 1 connected to PB4 / Arduino D5 w/ MOSFET
-  - Valve Row 1 Plant 2 connected to PB10 / Arduino D6 w/ MOSFET
-  - Valve Row 1 Plant 3 connected to PA8 / Arduino D7 w/ MOSFET
-  - Valve Row 2 Plant 1 connected to PA9 / Arduino D8 w/ MOSFET
-  - Valve Row 2 Plant 2 connected to PC7 / Arduino D9 w/ MOSFET
-  - Valve Row 2 Plant 3 connected to PB6 / Arduino D10 w/ MOSFET
+  - Valve Row 1 Plant 1 connected to B12 w/ MOSFET
+  - Valve Row 1 Plant 2 connected to B13 w/ MOSFET
+  - Valve Row 1 Plant 3 connected to B14 w/ MOSFET
+  - Valve Row 2 Plant 1 connected to B15 w/ MOSFET
+  - Valve Row 2 Plant 2 connected to A9 w/ MOSFET
+  - Valve Row 2 Plant 3 connected to A10 w/ MOSFET
   - 12V input, flyback diode across each valve coil
 Motor / pump (GPIO out, HIGH = on)
-  - Motor connected to PC6 (Morpho CN10) w/ MOSFET
+  - Motor connected to B3 w/ MOSFET
   - 12V input
 Grow lights, one per pod (GPIO out, HIGH = on). On for the pod's light hours
 per day (0-24, set in PROFILE), starting at P_LIGHT_START_H.
-  - Light Row 1 Plant 1 connected to PA6 / Arduino D12 w/ MOSFET
-  - Light Row 1 Plant 2 connected to PA7 / Arduino D11 w/ MOSFET
-  - Light Row 1 Plant 3 connected to PB12 (Morpho CN10) w/ MOSFET
-  - Light Row 2 Plant 1 connected to PB13 (Morpho CN10) w/ MOSFET
-  - Light Row 2 Plant 2 connected to PB14 (Morpho CN10) w/ MOSFET
-  - Light Row 2 Plant 3 connected to PB15 (Morpho CN10) w/ MOSFET
+  - Light Row 1 Plant 1 connected to B5 w/ MOSFET
+  - Light Row 1 Plant 2 connected to B6 w/ MOSFET
+  - Light Row 1 Plant 3 connected to B7 w/ MOSFET
+  - Light Row 2 Plant 1 connected to A3 w/ MOSFET
+  - Light Row 2 Plant 2 connected to B2 w/ MOSFET
+  - Light Row 2 Plant 3 connected to B10 w/ MOSFET
   - 5V input (logic-level N-MOSFET low side, 100k gate pull-down)
 Water level sensor (limit / float switch in the reservoir)
-  - One switch terminal to PB3 / Arduino D3, the other to GND.
-    PB3 uses the internal pull-up, so no resistor is needed.
+  - One switch terminal to B4, the other to GND.
+    B4 uses the internal pull-up, so no resistor is needed.
   - Mount it so the switch is CLOSED while there is enough water.
     That way a broken or unplugged wire also shows the LOW WATER fault.
   - LOW WATER is a fault (severity 2) but watering keeps running.
@@ -122,7 +159,7 @@ memory.x must have FLASH LENGTH = 384K so code stays out of the settings sector.
 mod lcd;
 //Allow plant settings to be saved
 mod settings;
-// Signal trace out of the ST-LINK USB serial port
+// Signal trace out of USART2 (A2) to a USB-serial adapter
 mod trace_out;
 
 
@@ -138,7 +175,7 @@ use cortex_m_rt::entry;
 use stm32f4xx_hal::{
     self as hal,
     adc::{config::{AdcConfig, SampleTime}, Adc},
-    gpio::{Edge, ExtiPin, Pin, PinState},
+    gpio::{Edge, ExtiPin, Output, Pin, PinState, PushPull},
     rcc::Config,
 };
 use crate::hal::{pac, pac::interrupt, prelude::*};
@@ -174,9 +211,9 @@ const OVERRUN_FAULT_S: u32 = 60;
 static FLOW_PULSES: AtomicU32 = AtomicU32::new(0);
 
 // The pin is kept here so the interrupt can clear its pending flag.
-static FLOW_PIN: Mutex<RefCell<Option<Pin<'C', 8>>>> = Mutex::new(RefCell::new(None));
+static FLOW_PIN: Mutex<RefCell<Option<Pin<'A', 8>>>> = Mutex::new(RefCell::new(None));
 
-// PC8 is on EXTI line 8, which shares the EXTI9_5 interrupt (lines 5..9)
+// PA8 is on EXTI line 8, which shares the EXTI9_5 interrupt (lines 5..9)
 #[interrupt]
 fn EXTI9_5() {
     FLOW_PULSES.fetch_add(1, Ordering::Relaxed);
@@ -340,6 +377,25 @@ fn send_trace(line: &Line<LINE_MAX>) {
 }
 
 /// Snapshot of every input and output, for the MANUAL screen
+/// The fault LED on PC13 is wired active low (pin low = LED on). This keeps the
+/// rest of the code simple: set_high() = on, set_low() = off, as for the other outputs.
+struct ActiveLow(Pin<'C', 13, Output<PushPull>>);
+
+impl ActiveLow {
+    fn set_high(&mut self) {
+        self.0.set_low();
+    }
+    fn set_low(&mut self) {
+        self.0.set_high();
+    }
+    fn toggle(&mut self) {
+        self.0.toggle();
+    }
+    fn is_set_high(&self) -> bool {
+        self.0.is_set_low()
+    }
+}
+
 struct ManualIo {
     joy: (u16, u16),
     button: bool,
@@ -377,10 +433,10 @@ fn save_all(store: &mut Store, settings: &Settings) -> bool {
 fn main() -> ! {
     if let (Some(dp), Some(cp)) = (pac::Peripherals::take(), cortex_m::peripheral::Peripherals::take())
     {
-        // Set up the system clock. We want to run at 48MHz for this one.
-        // NOTE: HSI is only ~1% accurate, so the software clock can drift several minutes a day.
-        // The Nucleo feeds an accurate 8 MHz from the ST-LINK into HSE; switching to it fixes that.
-        let mut rcc = dp.RCC.freeze(Config::hsi().sysclk(48.MHz()));
+        // System clock: 48 MHz from the Black Pill's 25 MHz crystal (HSE).
+        // The crystal keeps the time of day within seconds a day; the internal
+        // HSI oscillator is only ~1% accurate (up to ~15 minutes a day).
+        let mut rcc = dp.RCC.freeze(Config::hse(25.MHz()).sysclk(48.MHz()));
         let sysclk_hz: u32 = rcc.clocks.sysclk().raw();
 
         // Cycle counter for the task cycle timing
@@ -392,9 +448,9 @@ fn main() -> ! {
         // GPIO
         let gpioa = dp.GPIOA.split(&mut rcc);
         let gpiob = dp.GPIOB.split(&mut rcc);
-        let gpioc = dp.GPIOC.split(&mut rcc);
+        let gpioc = dp.GPIOC.split(&mut rcc); // only PC13-15 exist on this chip
 
-        // Signal trace: PA2 = USART2 TX, wired to the ST-LINK's USB serial port.
+        // Signal trace: PA2 = USART2 TX, to the RX pin of a USB-serial adapter.
         // Record it on the PC with tools/trace_record.py (see trace_out.rs).
         let trace_tx = dp
             .USART2
@@ -405,55 +461,55 @@ fn main() -> ! {
         // Joystick inputs
         let x_pin = gpioa.pa0.into_analog();
         let y_pin = gpioa.pa1.into_analog();
-        let sw = gpioa.pa10.into_pull_up_input(); // button pulls to GND when pressed
+        let sw = gpioa.pa15.into_pull_up_input(); // button pulls to GND when pressed
 
         // Moisture sensor inputs (sensors are always powered)
         let m0_pin = gpioa.pa4.into_analog(); // R1 P1
-        let m1_pin = gpiob.pb0.into_analog(); // R1 P2
-        let m2_pin = gpioc.pc1.into_analog(); // R1 P3
-        let m3_pin = gpioc.pc0.into_analog(); // R2 P1
-        let m4_pin = gpiob.pb1.into_analog(); // R2 P2
-        let m5_pin = gpioc.pc2.into_analog(); // R2 P3
+        let m1_pin = gpioa.pa5.into_analog(); // R1 P2
+        let m2_pin = gpioa.pa6.into_analog(); // R1 P3
+        let m3_pin = gpioa.pa7.into_analog(); // R2 P1
+        let m4_pin = gpiob.pb0.into_analog(); // R2 P2
+        let m5_pin = gpiob.pb1.into_analog(); // R2 P3
 
         // ADC1, 12-bit by default (shared by joystick and hygrometers)
         let mut adc = Adc::new(dp.ADC1, true, AdcConfig::default(), &mut rcc);
 
-        // Fault LED
-        let mut led_hmi = gpiob.pb5.into_push_pull_output();
+        // Fault LED on PC13 (active low, shared with the onboard LED), off at startup
+        let mut led_hmi = ActiveLow(gpioc.pc13.into_push_pull_output_in_state(PinState::High));
 
-        // Water level switch: PB3 to GND, internal pull-up (closed = pin low)
-        let level_sw = gpiob.pb3.into_pull_up_input();
+        // Water level switch: PB4 to GND, internal pull-up (closed = pin low)
+        let level_sw = gpiob.pb4.into_pull_up_input();
         let mut low_water = level_is_low(level_sw.is_low()); // start from the real state, no debounce wait
         let mut level_ticks: u32 = 0; // how long the switch has disagreed with `low_water`
 
         // Valves: all closed at startup. Index = valve number (see VALVE_OF).
         // Set one with valves[i].set_high() / set_low().
         let mut valves = [
-            gpiob.pb4.into_push_pull_output_in_state(PinState::Low).erase(),  // 0: R1 P1
-            gpiob.pb10.into_push_pull_output_in_state(PinState::Low).erase(), // 1: R1 P2
-            gpioa.pa8.into_push_pull_output_in_state(PinState::Low).erase(),  // 2: R1 P3
-            gpioa.pa9.into_push_pull_output_in_state(PinState::Low).erase(),  // 3: R2 P1
-            gpioc.pc7.into_push_pull_output_in_state(PinState::Low).erase(),  // 4: R2 P2
-            gpiob.pb6.into_push_pull_output_in_state(PinState::Low).erase(),  // 5: R2 P3
+            gpiob.pb12.into_push_pull_output_in_state(PinState::Low).erase(), // 0: R1 P1
+            gpiob.pb13.into_push_pull_output_in_state(PinState::Low).erase(), // 1: R1 P2
+            gpiob.pb14.into_push_pull_output_in_state(PinState::Low).erase(), // 2: R1 P3
+            gpiob.pb15.into_push_pull_output_in_state(PinState::Low).erase(), // 3: R2 P1
+            gpioa.pa9.into_push_pull_output_in_state(PinState::Low).erase(),  // 4: R2 P2
+            gpioa.pa10.into_push_pull_output_in_state(PinState::Low).erase(), // 5: R2 P3
         ];
 
         // Motor / pump: off at startup
-        let mut pump = gpioc.pc6.into_push_pull_output_in_state(PinState::Low);
+        let mut pump = gpiob.pb3.into_push_pull_output_in_state(PinState::Low);
 
         // Grow lights: off at startup, switched by the 1000 ms task. Index = light number (see LIGHT_OF).
         let mut lights = [
-            gpioa.pa6.into_push_pull_output_in_state(PinState::Low).erase(),  // 0: R1 P1
-            gpioa.pa7.into_push_pull_output_in_state(PinState::Low).erase(),  // 1: R1 P2
-            gpiob.pb12.into_push_pull_output_in_state(PinState::Low).erase(), // 2: R1 P3
-            gpiob.pb13.into_push_pull_output_in_state(PinState::Low).erase(), // 3: R2 P1
-            gpiob.pb14.into_push_pull_output_in_state(PinState::Low).erase(), // 4: R2 P2
-            gpiob.pb15.into_push_pull_output_in_state(PinState::Low).erase(), // 5: R2 P3
+            gpiob.pb5.into_push_pull_output_in_state(PinState::Low).erase(),  // 0: R1 P1
+            gpiob.pb6.into_push_pull_output_in_state(PinState::Low).erase(),  // 1: R1 P2
+            gpiob.pb7.into_push_pull_output_in_state(PinState::Low).erase(),  // 2: R1 P3
+            gpioa.pa3.into_push_pull_output_in_state(PinState::Low).erase(),  // 3: R2 P1
+            gpiob.pb2.into_push_pull_output_in_state(PinState::Low).erase(),  // 4: R2 P2
+            gpiob.pb10.into_push_pull_output_in_state(PinState::Low).erase(), // 5: R2 P3
         ];
 
-        // Flow meter: interrupt on every rising edge of PC8
+        // Flow meter: interrupt on every rising edge of PA8
         let mut syscfg = dp.SYSCFG.constrain(&mut rcc);
         let mut exti = dp.EXTI;
-        let mut flow_pin = gpioc.pc8; // input by default
+        let mut flow_pin = gpioa.pa8; // input by default
         flow_pin.make_interrupt_source(&mut syscfg);
         flow_pin.trigger_on_edge(&mut exti, Edge::Rising);
         flow_pin.enable_interrupt(&mut exti);
@@ -463,7 +519,7 @@ fn main() -> ! {
         // Create a delay abstraction based on SysTick (used by the LCD driver)
         let mut delay = cp.SYST.delay(&rcc.clocks);
 
-        // I2C1 on the Arduino D15 (SCL) / D14 (SDA) pins
+        // I2C1 on PB8 (SCL) / PB9 (SDA)
         let i2c = dp.I2C1.i2c((gpiob.pb8, gpiob.pb9), 100.kHz(), &mut rcc);
         let mut lcd = Lcd::new(i2c, LCD_ADDR, &mut delay).unwrap();
 

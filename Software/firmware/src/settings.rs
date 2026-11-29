@@ -1,6 +1,6 @@
 //! Plant settings saved in the STM32's own flash, so they survive power loss.
 //!
-//! Uses the last flash sector (sector 7: 128K at 0x0806_0000).
+//! Uses the last flash sector of the STM32F411CE (sector 7: 128K at 0x0806_0000).
 //! memory.x MUST keep program code out of it:  FLASH : ORIGIN = 0x08000000, LENGTH = 384K
 //!
 //! How it works: flash can only be rewritten after erasing a whole sector, which
