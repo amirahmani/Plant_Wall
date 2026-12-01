@@ -1,5 +1,7 @@
 
 
+
+
 /*
 Hardware setup:
   STM32F411CEU6 "Black Pill" (WeAct MiniF4): 512K flash, 128K RAM, 25 MHz crystal
@@ -12,7 +14,7 @@ Hardware setup:
 
         LEFT side                                  RIGHT side
    B12  Valve R1 P1                           VB   VBAT (not used)
-   B13  Valve R1 P2                           C13  LED HMI (active LOW, also the onboard LED)
+   B13  Valve R1 P2                           C13  Joystick button (also the onboard LED)
    B14  Valve R1 P3                           C14  32.768 kHz crystal - do not use
    B15  Valve R2 P1                           C15  32.768 kHz crystal - do not use
    A8   Flow meter signal (5V OK)             R    NRST (reset)
@@ -20,7 +22,7 @@ Hardware setup:
    A10  Valve R2 P3                           A1   Joystick Y (analog)
    A11  USB D-  (free, keep for USB)          A2   Trace TX (USART2) -> USB-serial RX
    A12  USB D+  (free, keep for USB)          A3   Light R2 P1
-   A15  Joystick button                       A4   Moisture sensor 0, R1 P1 (analog)
+   A15  LED HMI (active LOW)                  A4   Moisture sensor 0, R1 P1 (analog)
    B3   Pump / motor                          A5   Moisture sensor 1, R1 P2 (analog)
    B4   Water level switch                    A6   Moisture sensor 2, R1 P3 (analog)
    B5   Light R1 P1                           A7   Moisture sensor 3, R2 P1 (analog)
@@ -36,8 +38,8 @@ Hardware setup:
   Analog-capable pins on this chip: A0-A7, B0, B1 only. The analog pins are NOT
   5V tolerant; A8 and B3-B9, B12-B15 are.
   A15 and B4 are pulled up by the chip from reset until the firmware starts
-  (JTAG pins), so they carry the two inputs. An output there would switch its
-  MOSFET on at every power-up.
+  (JTAG pins). B4 carries an input; A15 carries the active-low case LED, so the
+  pull-up keeps it off. A MOSFET output there would switch on at every power-up.
 ----------------------------------------------------------------------
 
 HMI:
@@ -46,11 +48,13 @@ Joystick
   - Joystick X connected to A0. The board's KEY button is also on A0,
     so pressing KEY acts like joystick left (back).
   - Joystick Y connected to A1
-  - Button connected to A15 (internal pull-up), pulls to GND when pressed
+  - Button connected to C13 (internal pull-up), pulls to GND when pressed.
+    The onboard LED sits between 3V3 and C13, so it lights while the button
+    is held.
   - 3.3V input
 LED's
-  - LED HMI (red, on the case) connected to C13, together with the onboard LED.
-    C13 is active LOW and can only sink 3 mA: wire 3V3 -> 2.2k -> LED -> C13.
+  - LED HMI (red, on the case) connected to A15, active LOW:
+    wire 3V3 -> 2.2k -> LED -> A15 (the reset pull-up keeps it off at power-up).
       fast flash (2 Hz) = severity 1-2 fault (e.g. NO FLOW, LOW WATER),
       slow blink (0.5 Hz) = severity 3 fault (e.g. NOT WET), off otherwise
 LCD - I2C 16x2
@@ -377,9 +381,9 @@ fn send_trace(line: &Line<LINE_MAX>) {
 }
 
 /// Snapshot of every input and output, for the MANUAL screen
-/// The fault LED on PC13 is wired active low (pin low = LED on). This keeps the
+/// The fault LED on PA15 is wired active low (pin low = LED on). This keeps the
 /// rest of the code simple: set_high() = on, set_low() = off, as for the other outputs.
-struct ActiveLow(Pin<'C', 13, Output<PushPull>>);
+struct ActiveLow(Pin<'A', 15, Output<PushPull>>);
 
 impl ActiveLow {
     fn set_high(&mut self) {
@@ -461,7 +465,7 @@ fn main() -> ! {
         // Joystick inputs
         let x_pin = gpioa.pa0.into_analog();
         let y_pin = gpioa.pa1.into_analog();
-        let sw = gpioa.pa15.into_pull_up_input(); // button pulls to GND when pressed
+        let sw = gpioc.pc13.into_pull_up_input(); // button pulls to GND when pressed
 
         // Moisture sensor inputs (sensors are always powered)
         let m0_pin = gpioa.pa4.into_analog(); // R1 P1
@@ -474,8 +478,8 @@ fn main() -> ! {
         // ADC1, 12-bit by default (shared by joystick and hygrometers)
         let mut adc = Adc::new(dp.ADC1, true, AdcConfig::default(), &mut rcc);
 
-        // Fault LED on PC13 (active low, shared with the onboard LED), off at startup
-        let mut led_hmi = ActiveLow(gpioc.pc13.into_push_pull_output_in_state(PinState::High));
+        // Fault LED on PA15 (active low), off at startup
+        let mut led_hmi = ActiveLow(gpioa.pa15.into_push_pull_output_in_state(PinState::High));
 
         // Water level switch: PB4 to GND, internal pull-up (closed = pin low)
         let level_sw = gpiob.pb4.into_pull_up_input();
