@@ -22,7 +22,7 @@ Hardware setup:
    A10  Valve R2 P3                           A1   Joystick Y (analog)
    A11  USB D-  (free, keep for USB)          A2   Trace TX (USART2) -> USB-serial RX
    A12  USB D+  (free, keep for USB)          A3   Light R2 P1
-   A15  LED HMI (active LOW)                  A4   Moisture sensor 0, R1 P1 (analog)
+   A15  LED HMI (active HIGH)                 A4   Moisture sensor 0, R1 P1 (analog)
    B3   Pump / motor                          A5   Moisture sensor 1, R1 P2 (analog)
    B4   Water level switch                    A6   Moisture sensor 2, R1 P3 (analog)
    B5   Light R1 P1                           A7   Moisture sensor 3, R2 P1 (analog)
@@ -38,8 +38,8 @@ Hardware setup:
   Analog-capable pins on this chip: A0-A7, B0, B1 only. The analog pins are NOT
   5V tolerant; A8 and B3-B9, B12-B15 are.
   A15 and B4 are pulled up by the chip from reset until the firmware starts
-  (JTAG pins). B4 carries an input; A15 carries the active-low case LED, so the
-  pull-up keeps it off. A MOSFET output there would switch on at every power-up.
+  (JTAG pins). B4 carries an input; A15 carries the case LED, which may glow
+  faintly during reset. A MOSFET output there would switch on at every power-up.
 ----------------------------------------------------------------------
 
 HMI:
@@ -53,8 +53,8 @@ Joystick
     is held.
   - 3.3V input
 LED's
-  - LED HMI (red, on the case) connected to A15, active LOW:
-    wire 3V3 -> 2.2k -> LED -> A15 (the reset pull-up keeps it off at power-up).
+  - LED HMI (red, on the case) connected to A15, active HIGH:
+    wire A15 -> 2.2k -> LED -> GND.
       fast flash (2 Hz) = severity 1-2 fault (e.g. NO FLOW, LOW WATER),
       slow blink (0.5 Hz) = severity 3 fault (e.g. NOT WET), off otherwise
 LCD - I2C 16x2
@@ -98,7 +98,10 @@ Motor / pump (GPIO out, HIGH = on)
   - Motor connected to B3 w/ MOSFET
   - 12V input
 Grow lights, one per pod (GPIO out, HIGH = on). On for the pod's light hours
-per day (0-24, set in PROFILE), starting at P_LIGHT_START_H.
+per day (0-24, set in PROFILE), starting at the WATER TIME. Worked out from the
+time every second, so after a restart a light still inside its hours comes back
+on at once. Clock not set (lost on power loss): the hours start at power-up.
+(Schedule and tests: plant_logic/src/plant.rs)
   - Light Row 1 Plant 1 connected to B5 w/ MOSFET
   - Light Row 1 Plant 2 connected to B6 w/ MOSFET
   - Light Row 1 Plant 3 connected to B7 w/ MOSFET
@@ -117,8 +120,9 @@ Water level sensor (limit / float switch in the reservoir)
 
 Screens (all text is built and unit-tested in plant_logic/src/display.rs):
 
-  MAIN         "R# P# ACT TGT SM"   header (every 2 s it shows the worst active
-               "R1 P2 42% 50% OK"   fault instead, if there is one)
+  MAIN         "R# P# ACT TGT SM"   line 1 takes turns every 2 s: this header,
+               "R1 P2 42% 50% OK"   the plant's grow light ("LT ON  5h03 LEFT" /
+                                    "LT ON IN  6h57"), and the worst fault if any
                ACT = moisture now, TGT = target, SM = state:
                  OK at target   LO below target (watered at the water time)
                  WT watering    SK soaking in   LN pot learning
@@ -179,7 +183,7 @@ use cortex_m_rt::entry;
 use stm32f4xx_hal::{
     self as hal,
     adc::{config::{AdcConfig, SampleTime}, Adc},
-    gpio::{Edge, ExtiPin, Output, Pin, PinState, PushPull},
+    gpio::{Edge, ExtiPin, Pin, PinState},
     rcc::Config,
 };
 use crate::hal::{pac, pac::interrupt, prelude::*};
@@ -381,25 +385,6 @@ fn send_trace(line: &Line<LINE_MAX>) {
 }
 
 /// Snapshot of every input and output, for the MANUAL screen
-/// The fault LED on PA15 is wired active low (pin low = LED on). This keeps the
-/// rest of the code simple: set_high() = on, set_low() = off, as for the other outputs.
-struct ActiveLow(Pin<'A', 15, Output<PushPull>>);
-
-impl ActiveLow {
-    fn set_high(&mut self) {
-        self.0.set_low();
-    }
-    fn set_low(&mut self) {
-        self.0.set_high();
-    }
-    fn toggle(&mut self) {
-        self.0.toggle();
-    }
-    fn is_set_high(&self) -> bool {
-        self.0.is_set_low()
-    }
-}
-
 struct ManualIo {
     joy: (u16, u16),
     button: bool,
@@ -478,8 +463,8 @@ fn main() -> ! {
         // ADC1, 12-bit by default (shared by joystick and hygrometers)
         let mut adc = Adc::new(dp.ADC1, true, AdcConfig::default(), &mut rcc);
 
-        // Fault LED on PA15 (active low), off at startup
-        let mut led_hmi = ActiveLow(gpioa.pa15.into_push_pull_output_in_state(PinState::High));
+        // Fault LED on PA15 (active high), off at startup
+        let mut led_hmi = gpioa.pa15.into_push_pull_output_in_state(PinState::Low);
 
         // Water level switch: PB4 to GND, internal pull-up (closed = pin low)
         let level_sw = gpiob.pb4.into_pull_up_input();
@@ -574,8 +559,9 @@ fn main() -> ! {
         let mut last_water_day: Option<u32> = None; // day number of the last daily run
 
         // Watering state
-        let mut water = Water::Standby;
-        let mut pid = Pid::new(); // PID state of the pod being watered
+        let mut water = Water::Standby; // what the pump is doing
+        let mut run = Run::new(); // each pod's progress through the watering run (PID, doses, soaking)
+        let mut soak_sample_s: u32 = 0; // next moisture reading while any pod soaks
         let mut last_dose_ml: f32 = 0.0; // last PID output, for the trace
         let mut water_run_due = false;
         let mut next_water_s: u32 = 0; // fallback schedule while the clock isn't set
@@ -1197,10 +1183,22 @@ fn main() -> ! {
                 if drawing {
                     match mode {
                         Mode::Browse => {
-                            // Header; every other 2 s the worst active fault instead (not info-only ones)
+                            // Takes turns every 2 s: header, this plant's grow light,
+                            // and the worst active fault (not info-only ones)
                             let fault = faults.top().filter(|(k, _)| k.severity() < SEV_INFO);
-                            match fault {
-                                Some((k, pod)) if (seconds / 2) % 2 == 1 => show!(lcd, delay, 0, fault_text(k, pod).as_str()),
+                            match (main_top(seconds, fault.is_some()), fault) {
+                                (MainTop::Fault, Some((k, pod))) => show!(lcd, delay, 0, fault_text(k, pod).as_str()),
+                                (MainTop::Light, _) => {
+                                    let (r, p) = row_plant(sel_idx);
+                                    let (now, start) = light_clock(clock_set.then_some(tod), seconds, settings.water_time);
+                                    let light = light_state(
+                                        plant_pod_installed(r, p, &hygro_ok),
+                                        now,
+                                        start,
+                                        settings.plant(sel_idx).light_h,
+                                    );
+                                    show!(lcd, delay, 0, light_text(light).as_str());
+                                }
                                 _ => show!(lcd, delay, 0, MAIN_HEADER),
                             }
                         }
@@ -1320,6 +1318,7 @@ fn main() -> ! {
                             cfg.water,
                             act.unwrap_or(0),
                             &water,
+                            run.is_soaking(sel_idx),
                             learning_here,
                             faults.pod_has_fault(sel_idx),
                         );
@@ -1437,28 +1436,44 @@ fn main() -> ! {
                 // -------------------------------------------------
                 // Watering control loop (one step per 100 ms)
                 // -------------------------------------------------
+                // SOAK: pods that were just watered wait for their reading to settle,
+                // read every P_HOLD_SAMPLE_S; settled ones are READY for the next dose.
+                if run.soaking() {
+                    run.soak_step(seconds, moisture_reads, |i| {
+                        let (r, p) = row_plant(i);
+                        SENSOR_OF[r][p].map(|s| moisture[s])
+                    });
+                    if seconds >= soak_sample_s {
+                        read_due = true;
+                        soak_sample_s = seconds + P_HOLD_SAMPLE_S;
+                    }
+                }
+
                 water = match water {
                     // ---------- STANDBY: wait for the next watering run ----------
                     Water::Standby => {
                         if water_run_due && moisture_reads > 0 && !auto_paused {
                             water_run_due = false;
-                            next_pod(0, &hygro_ok, &mut pid)
+                            run.start(&hygro_ok);
+                            run.next(0)
                         } else {
                             Water::Standby
                         }
                     }
 
+                    // ---------- WAIT: pump idle while every pod left is soaking ----------
+                    Water::Wait => run.next(0),
+
                     // ---------- EVALUATE: PID decides the next dose ----------
-                    Water::Evaluate { idx, cycle } => {
+                    Water::Evaluate { idx } => {
                         let cfg = *settings.plant(idx);
                         match sensor_valve(idx, &hygro_ok) {
-                            Some((s, _)) => match decide(cfg.water, moisture[s], cycle, &mut pid, cfg.pot_ml_per_pct()) {
+                            Some((s, _)) => match decide(cfg.water, moisture[s], run.cycles[idx], &mut run.pids[idx], cfg.pot_ml_per_pct()) {
                                 Decision::Dose(ml) => {
                                     last_dose_ml = ml;
                                     pump.set_high(); // PRE-CONTROL: pump on, valve still closed
                                     Water::Active {
                                         idx,
-                                        cycle,
                                         sub: ActiveSub::PreControl,
                                         start_n: n,
                                         start_s: seconds,
@@ -1468,29 +1483,33 @@ fn main() -> ! {
                                 }
                                 Decision::Done => {
                                     faults.set(FaultKind::NotWet, Some(idx), false);
-                                    next_pod(idx + 1, &hygro_ok, &mut pid)
+                                    run.pods[idx] = PodRun::Out;
+                                    run.next(idx + 1)
                                 }
                                 Decision::NotReached => {
                                     faults.set(FaultKind::NotWet, Some(idx), true);
-                                    next_pod(idx + 1, &hygro_ok, &mut pid)
+                                    run.pods[idx] = PodRun::Out;
+                                    run.next(idx + 1)
                                 }
                             },
-                            None => next_pod(idx + 1, &hygro_ok, &mut pid), // pod not installed: skip
+                            None => {
+                                run.pods[idx] = PodRun::Out; // pod not installed: skip
+                                run.next(idx + 1)
+                            }
                         }
                     }
 
                     // ---------- ACTIVE / PRE-CONTROL: build pressure ----------
-                    Water::Active { idx, cycle, sub: ActiveSub::PreControl, start_n, goal, .. } => {
+                    Water::Active { idx, sub: ActiveSub::PreControl, start_n, goal, .. } => {
                         let (r, p) = row_plant(idx);
                         if !plant_pod_installed(r, p, &hygro_ok) {
-                            Water::Slowdown { idx, cycle, start_n: n, end: RunEnd::Removed }
+                            Water::Slowdown { idx, start_n: n, end: RunEnd::Removed }
                         } else if n.wrapping_sub(start_n) * TICK_MS >= P_PRECONTROL_MS {
                             if let Some(v) = valve_of(idx) {
                                 valves[v].set_high(); // FLOW ACTIVE: valve opens
                             }
                             Water::Active {
                                 idx,
-                                cycle,
                                 sub: ActiveSub::FlowActive,
                                 start_n: n,
                                 start_s: seconds,
@@ -1503,7 +1522,7 @@ fn main() -> ! {
                     }
 
                     // ---------- ACTIVE / FLOW ACTIVE: deliver the dose ----------
-                    Water::Active { idx, cycle, sub: ActiveSub::FlowActive, start_s, start_pulses, goal, .. } => {
+                    Water::Active { idx, sub: ActiveSub::FlowActive, start_s, start_pulses, goal, .. } => {
                         let delivered = FLOW_PULSES.load(Ordering::Relaxed).wrapping_sub(start_pulses);
                         let run_s = seconds - start_s;
                         let no_flow = run_s >= P_FLOW_CHECK_S && flow_lpm < FLOW_SHOW_MIN_LPM;
@@ -1524,14 +1543,14 @@ fn main() -> ! {
                                 if let Some(v) = valve_of(idx) {
                                     valves[v].set_low(); // SLOWDOWN: valve closes first...
                                 }
-                                Water::Slowdown { idx, cycle, start_n: n, end }
+                                Water::Slowdown { idx, start_n: n, end }
                             }
                             None => water,
                         }
                     }
 
                     // ---------- SLOWDOWN: ...then the pump stops ----------
-                    Water::Slowdown { idx, cycle, start_n, end } => {
+                    Water::Slowdown { idx, start_n, end } => {
                         if n.wrapping_sub(start_n) * TICK_MS >= P_SLOWDOWN_MS {
                             pump.set_low();
                             if let Some(v) = valve_of(idx) {
@@ -1540,55 +1559,23 @@ fn main() -> ! {
                             match end {
                                 RunEnd::Done => {
                                     faults.set(FaultKind::NoFlow, Some(idx), false); // water moved
-                                    read_due = true; // first HOLD reading right away
-                                    Water::Hold {
-                                        idx,
-                                        cycle: cycle + 1,
-                                        start_s: seconds,
-                                        reads: moisture_reads,
-                                        last: None,
-                                        steady: 0,
-                                        next_sample_s: seconds + P_HOLD_SAMPLE_S,
+                                    run.cycles[idx] += 1;
+                                    if !run.soaking() {
+                                        read_due = true; // first SOAK reading right away
+                                        soak_sample_s = seconds + P_HOLD_SAMPLE_S;
                                     }
+                                    // SOAK, and the pump moves on to the next pod meanwhile
+                                    run.pods[idx] = PodRun::Soak(Soak::new(seconds, moisture_reads));
                                 }
                                 RunEnd::NoFlow => {
                                     faults.set(FaultKind::NoFlow, Some(idx), true);
-                                    next_pod(idx + 1, &hygro_ok, &mut pid)
+                                    run.pods[idx] = PodRun::Out;
                                 }
-                                RunEnd::Removed => next_pod(idx + 1, &hygro_ok, &mut pid),
+                                RunEnd::Removed => run.pods[idx] = PodRun::Out,
                             }
+                            run.next(idx + 1)
                         } else {
                             water
-                        }
-                    }
-
-                    // ---------- HOLD: wait for moisture to settle ----------
-                    Water::Hold { idx, cycle, start_s, reads, last, steady, next_sample_s } => {
-                        let (r, p) = row_plant(idx);
-                        let sensor = SENSOR_OF[r][p];
-                        let (mut last, mut steady, mut next_sample_s) = (last, steady, next_sample_s);
-
-                        // New reading in: count how many in a row barely changed
-                        let fresh = moisture_reads != reads;
-                        if fresh {
-                            if let Some(s) = sensor {
-                                let now = moisture[s];
-                                steady = match last {
-                                    Some(prev) if now.abs_diff(prev) <= P_HOLD_STEADY_PCT => steady + 1,
-                                    _ => 0,
-                                };
-                                last = Some(now);
-                            }
-                        }
-
-                        if steady >= P_HOLD_STEADY_COUNT || seconds - start_s >= P_HOLD_MAX_S || sensor.is_none() {
-                            Water::Evaluate { idx, cycle } // settled (or gave up waiting): next PID step
-                        } else {
-                            if seconds >= next_sample_s {
-                                read_due = true;
-                                next_sample_s = seconds + P_HOLD_SAMPLE_S;
-                            }
-                            Water::Hold { idx, cycle, start_s, reads: moisture_reads, last, steady, next_sample_s }
                         }
                     }
                 };
@@ -1687,22 +1674,23 @@ fn main() -> ! {
                     water_run_due = true;
                 }
 
-                // Grow lights: each installed pod is lit for its light hours per day.
-                // With the clock set the day starts at P_LIGHT_START_H; without it
-                // (e.g. after a power loss) the light period starts at power-up.
+                // Grow lights: each installed pod is lit for its light hours, starting
+                // at the WATER TIME. Decided from the time alone every second, so a
+                // restart inside the light hours turns the light straight back on.
+                // Clock not set (lost on power loss): the hours start at power-up.
                 // (SYS CHECK and MANUAL switch the lights themselves while open)
-                let (light_now, light_start) = if clock_set {
-                    (tod, P_LIGHT_START_H as u32 * 3600)
-                } else {
-                    (seconds % SECONDS_PER_DAY, 0)
-                };
+                let (light_now, light_start) = light_clock(clock_set.then_some(tod), seconds, settings.water_time);
                 if !matches!(mode, Mode::SysCheck { .. } | Mode::Manual { .. }) {
                     for r in 0..ROWS {
                         for p in 0..PLANTS_PER_ROW[r] {
                             if let Some(l) = LIGHT_OF[r][p] {
-                                let len = settings.plants[r][p].light_h as u32 * 3600;
-                                let on = plant_pod_installed(r, p, &hygro_ok)
-                                    && in_daily_window(light_now, light_start, len);
+                                let on = light_state(
+                                    plant_pod_installed(r, p, &hygro_ok),
+                                    light_now,
+                                    light_start,
+                                    settings.plants[r][p].light_h,
+                                )
+                                .is_on();
                                 if on {
                                     lights[l].set_high();
                                 } else {
@@ -1809,9 +1797,9 @@ fn main() -> ! {
                     mode: mode.trace_code(),
                     water_state: water.code(),
                     water_pod: idx_code(water.pod()),
-                    water_cycle: water.cycle(),
+                    water_cycle: water.pod().map_or(0, |i| run.cycles[i]),
                     dose_ml: last_dose_ml as u16,
-                    pid_i_ml: pid.integral() as u16,
+                    pid_i_ml: water.pod().map_or(0.0, |i| run.pids[i].integral()) as u16,
                     goal_pulses,
                     delivered_pulses,
                     pump: pump.is_set_high(),

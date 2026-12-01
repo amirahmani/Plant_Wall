@@ -1,25 +1,39 @@
 //! Control loop for each plant: state machine + PID dosing.
 //!
 //! Once a day at the WATER TIME (or every P_WATER_INTERVAL_S while the clock
-//! isn't set), go through the installed pods one at a time (in series).
+//! isn't set), every installed pod joins a watering run. There is one pump, so
+//! only one pod gets water at a time, but while a pod soaks in the pump moves
+//! on to the others instead of waiting.
+//!
+//! The pump (`Water`):
 //!
 //! ```text
-//!   STANDBY      nothing running, waiting for the next watering run
-//!      |  run due
+//!   STANDBY      no run, waiting for the next watering time
+//!      |  run due: every installed pod -> READY
 //!      v
-//!   EVALUATE     (one 100 ms step) PID: target vs current moisture -> dose in mL
-//!      |  dose needed                  | at target / OFF -> next pod
-//!      v                               | max cycles used -> NOT WET fault, next pod
+//!   EVALUATE     (one 100 ms step) next READY pod, round robin after the last one:
+//!      |         PID: target vs current moisture -> dose in mL
+//!      |  dose needed                  | at target / OFF -> pod leaves the run
+//!      v                               | max cycles used -> NOT WET fault, leaves the run
 //!   ACTIVE
 //!     PRE-CONTROL  pump on, valve closed, P_PRECONTROL_MS to build pressure
 //!     FLOW ACTIVE  valve open until the flow meter counts the dose
 //!                  (also stops on P_PUMP_MAX_S, no flow -> NO FLOW fault, or pod unplugged)
 //!      v
-//!   SLOWDOWN     valve closes, P_SLOWDOWN_MS later the pump stops
+//!   SLOWDOWN     valve closes, P_SLOWDOWN_MS later the pump stops; the pod SOAKS
 //!      v
-//!   HOLD         read moisture every P_HOLD_SAMPLE_S until it is steady
-//!                (changes <= P_HOLD_STEADY_PCT for P_HOLD_STEADY_COUNT readings
-//!                in a row) or P_HOLD_MAX_S passes, then back to EVALUATE
+//!   EVALUATE the next READY pod, or WAIT while every pod left is soaking,
+//!   or STANDBY once no pod is left in the run
+//! ```
+//!
+//! Each pod in the run (`PodRun`):
+//!
+//! ```text
+//!   READY  waiting for its turn at the pump
+//!   SOAK   watered; moisture is read every P_HOLD_SAMPLE_S while any pod soaks.
+//!          Steady = changes <= P_HOLD_STEADY_PCT for P_HOLD_STEADY_COUNT readings
+//!          in a row. Steady, or P_HOLD_MAX_S passed -> READY for the next dose
+//!   OUT    not in the run, or finished (at target, NOT WET, NO FLOW, unplugged)
 //! ```
 //!
 //! PID (evaluated once per cycle, output = dose in mL):
@@ -37,7 +51,8 @@
 //! twice the water for the same error.
 //!
 //! The pod counts as done once error <= P_DEADBAND_PCT. Water can only be added,
-//! so the integral never goes negative. The PID resets for each pod.
+//! so the integral never goes negative. Each pod has its own PID, reset at the
+//! start of every run.
 //!
 //! The state machine is stepped every 100 ms (in the firmware), so the display,
 //! joystick and flow meter keep running the whole time.
@@ -55,23 +70,24 @@ pub enum ActiveSub {
 /// Why a pump run ended (decides what happens after SLOWDOWN)
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum RunEnd {
-    Done,    // dose delivered, or timed out: go to HOLD
+    Done,    // dose delivered, or timed out: the pod SOAKS
     NoFlow,  // pump ran but the flow meter saw nothing: fault, next pod
     Removed, // pod unplugged mid-run: next pod
 }
 
-/// Watering state machine. `idx` = plant slot, `cycle` = doses given to this pod so far.
+/// What the pump is doing. `idx` = plant slot getting water.
+/// (Each pod's own progress through the run is in `Run`.)
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Water {
     Standby,
-    Evaluate { idx: usize, cycle: u8 },
-    Active { idx: usize, cycle: u8, sub: ActiveSub, start_n: u32, start_s: u32, start_pulses: u32, goal: u32 },
-    Slowdown { idx: usize, cycle: u8, start_n: u32, end: RunEnd },
-    Hold { idx: usize, cycle: u8, start_s: u32, reads: u32, last: Option<u8>, steady: u8, next_sample_s: u32 },
+    Evaluate { idx: usize },
+    Active { idx: usize, sub: ActiveSub, start_n: u32, start_s: u32, start_pulses: u32, goal: u32 },
+    Slowdown { idx: usize, start_n: u32, end: RunEnd },
+    Wait, // pump idle: every pod left in the run is soaking
 }
 
 impl Water {
-    /// Code for the trace: 0 standby, 1 evaluate, 2 pre-control, 3 flow active, 4 slowdown, 5 hold
+    /// Code for the trace: 0 standby, 1 evaluate, 2 pre-control, 3 flow active, 4 slowdown, 5 wait
     pub fn code(&self) -> u8 {
         match self {
             Water::Standby => 0,
@@ -79,35 +95,126 @@ impl Water {
             Water::Active { sub: ActiveSub::PreControl, .. } => 2,
             Water::Active { sub: ActiveSub::FlowActive, .. } => 3,
             Water::Slowdown { .. } => 4,
-            Water::Hold { .. } => 5,
+            Water::Wait => 5,
         }
     }
 
-    /// Plant slot being worked on, if any
+    /// Plant slot at the pump, if any
     pub fn pod(&self) -> Option<usize> {
         match *self {
-            Water::Standby => None,
-            Water::Evaluate { idx, .. }
+            Water::Standby | Water::Wait => None,
+            Water::Evaluate { idx }
             | Water::Active { idx, .. }
-            | Water::Slowdown { idx, .. }
-            | Water::Hold { idx, .. } => Some(idx),
-        }
-    }
-
-    /// Doses given to that pod so far (0 in standby)
-    pub fn cycle(&self) -> u8 {
-        match *self {
-            Water::Standby => 0,
-            Water::Evaluate { cycle, .. }
-            | Water::Active { cycle, .. }
-            | Water::Slowdown { cycle, .. }
-            | Water::Hold { cycle, .. } => cycle,
+            | Water::Slowdown { idx, .. } => Some(idx),
         }
     }
 }
 
-/// PID state for the pod being watered (reset for each pod)
+/// A pod soaking in after a dose: waits for its reading to settle
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Soak {
+    start_s: u32,      // when the dose ended
+    reads: u32,        // moisture reading count last seen
+    last: Option<u8>,  // previous reading, %
+    steady: u8,        // readings in a row that barely changed
+}
+
+impl Soak {
+    pub fn new(now_s: u32, reads: u32) -> Self {
+        Soak { start_s: now_s, reads, last: None, steady: 0 }
+    }
+
+    /// Feed the latest moisture (`pct` = None: pod has no sensor).
+    /// `reads` is the reading count, so each reading is only counted once.
+    /// Returns true once settled (or waited P_HOLD_MAX_S): ready for the next dose.
+    pub fn step(&mut self, now_s: u32, reads: u32, pct: Option<u8>) -> bool {
+        if reads != self.reads {
+            self.reads = reads;
+            if let Some(now) = pct {
+                self.steady = match self.last {
+                    Some(prev) if now.abs_diff(prev) <= P_HOLD_STEADY_PCT => self.steady.saturating_add(1),
+                    _ => 0,
+                };
+                self.last = Some(now);
+            }
+        }
+        pct.is_none() || self.steady >= P_HOLD_STEADY_COUNT || now_s.wrapping_sub(self.start_s) >= P_HOLD_MAX_S
+    }
+}
+
+/// Where one pod is in the current watering run
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum PodRun {
+    Out,        // not in this run, or finished with it
+    Ready,      // waiting for its turn at the pump
+    Soak(Soak), // watered, soaking in
+}
+
+/// Every pod's progress through a watering run
 #[derive(Clone, Copy, Debug)]
+pub struct Run {
+    pub pods: [PodRun; PLANT_SLOTS],
+    pub cycles: [u8; PLANT_SLOTS], // doses given in this run
+    pub pids: [Pid; PLANT_SLOTS],
+}
+
+impl Run {
+    pub const fn new() -> Self {
+        Run {
+            pods: [PodRun::Out; PLANT_SLOTS],
+            cycles: [0; PLANT_SLOTS],
+            pids: [Pid::new(); PLANT_SLOTS],
+        }
+    }
+
+    /// New run: every installed pod is READY, with a fresh PID
+    pub fn start(&mut self, hygro_ok: &[bool; SENSORS]) {
+        *self = Run::new();
+        for i in 0..PLANT_SLOTS {
+            if sensor_valve(i, hygro_ok).is_some() {
+                self.pods[i] = PodRun::Ready;
+            }
+        }
+    }
+
+    /// First READY pod at or after `from`, wrapping around (round robin)
+    pub fn next_ready(&self, from: usize) -> Option<usize> {
+        (0..PLANT_SLOTS)
+            .map(|k| (from + k) % PLANT_SLOTS)
+            .find(|&i| self.pods[i] == PodRun::Ready)
+    }
+
+    pub fn soaking(&self) -> bool {
+        self.pods.iter().any(|p| matches!(p, PodRun::Soak(_)))
+    }
+
+    pub fn is_soaking(&self, idx: usize) -> bool {
+        matches!(self.pods[idx], PodRun::Soak(_))
+    }
+
+    /// Step every soaking pod; settled ones become READY.
+    /// `pct(i)` = moisture of plant slot i (None: no sensor).
+    pub fn soak_step(&mut self, now_s: u32, reads: u32, pct: impl Fn(usize) -> Option<u8>) {
+        for i in 0..PLANT_SLOTS {
+            if let PodRun::Soak(mut soak) = self.pods[i] {
+                self.pods[i] = if soak.step(now_s, reads, pct(i)) { PodRun::Ready } else { PodRun::Soak(soak) };
+            }
+        }
+    }
+
+    /// The pump is free: EVALUATE the next READY pod after `from`,
+    /// WAIT while the others soak, or STANDBY once the run is over.
+    pub fn next(&self, from: usize) -> Water {
+        match self.next_ready(from) {
+            Some(idx) => Water::Evaluate { idx },
+            None if self.soaking() => Water::Wait,
+            None => Water::Standby,
+        }
+    }
+}
+
+/// PID state of one pod (reset at the start of each run)
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Pid {
     integral: f32,          // mL, already scaled by Ki
     last_meas: Option<f32>, // moisture % at the previous cycle, for D
@@ -168,25 +275,13 @@ pub fn pulses_to_ml(pulses: u32) -> u32 {
     (pulses as f32 * 1000.0 / P_FLOW_PULSES_PER_L) as u32
 }
 
-/// Move on to the first installed pod at or after `from` (fresh PID), or STANDBY
-/// when the run is done.
-pub fn next_pod(from: usize, hygro_ok: &[bool; SENSORS], pid: &mut Pid) -> Water {
-    match (from..PLANT_SLOTS).find(|&i| sensor_valve(i, hygro_ok).is_some()) {
-        Some(idx) => {
-            *pid = Pid::new();
-            Water::Evaluate { idx, cycle: 0 }
-        }
-        None => Water::Standby,
-    }
-}
-
 /// What the main screen shows in its state column (SM) for one plant
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum PodState {
     Missing,  // "--" pod not installed (sensor not plugged in / not calibrated)
     Learning, // "LN" pot learning running on this pod
     Watering, // "WT" being watered right now
-    Soaking,  // "SK" watered, waiting for the reading to settle
+    Soaking,  // "SK" watered, waiting for the reading to settle (pump serves the others)
     Fault,    // "FL" has an active fault (see MENU > FAULTS)
     Off,      // "OF" target OFF: never watered automatically
     Low,      // "LO" drier than target: will be watered at the next watering time
@@ -215,6 +310,7 @@ pub fn pod_state(
     target: u8,
     moisture: u8,
     water: &Water,
+    soaking: bool,
     learning: bool,
     has_fault: bool,
 ) -> PodState {
@@ -222,10 +318,10 @@ pub fn pod_state(
         PodState::Missing
     } else if learning {
         PodState::Learning
-    } else if water.pod() == Some(idx) && matches!(water, Water::Hold { .. }) {
-        PodState::Soaking
     } else if water.pod() == Some(idx) {
         PodState::Watering
+    } else if soaking {
+        PodState::Soaking
     } else if has_fault {
         PodState::Fault
     } else if target == 0 {
@@ -322,19 +418,19 @@ mod tests {
     fn water_codes_are_distinct_and_in_order() {
         let states = [
             Water::Standby,
-            Water::Evaluate { idx: 1, cycle: 2 },
-            Water::Active { idx: 1, cycle: 2, sub: ActiveSub::PreControl, start_n: 0, start_s: 0, start_pulses: 0, goal: 0 },
-            Water::Active { idx: 1, cycle: 2, sub: ActiveSub::FlowActive, start_n: 0, start_s: 0, start_pulses: 0, goal: 0 },
-            Water::Slowdown { idx: 1, cycle: 2, start_n: 0, end: RunEnd::Done },
-            Water::Hold { idx: 1, cycle: 2, start_s: 0, reads: 0, last: None, steady: 0, next_sample_s: 0 },
+            Water::Evaluate { idx: 1 },
+            Water::Active { idx: 1, sub: ActiveSub::PreControl, start_n: 0, start_s: 0, start_pulses: 0, goal: 0 },
+            Water::Active { idx: 1, sub: ActiveSub::FlowActive, start_n: 0, start_s: 0, start_pulses: 0, goal: 0 },
+            Water::Slowdown { idx: 1, start_n: 0, end: RunEnd::Done },
+            Water::Wait,
         ];
         for (i, w) in states.iter().enumerate() {
             assert_eq!(w.code() as usize, i, "{w:?}");
         }
         assert_eq!(Water::Standby.pod(), None);
-        assert_eq!(Water::Standby.cycle(), 0);
-        for w in &states[1..] {
-            assert_eq!((w.pod(), w.cycle()), (Some(1), 2), "{w:?}");
+        assert_eq!(Water::Wait.pod(), None);
+        for w in &states[1..5] {
+            assert_eq!(w.pod(), Some(1), "{w:?}");
         }
     }
 
@@ -362,17 +458,16 @@ mod tests {
 
     // ---- main screen state ----
     fn state(water: Water, installed: bool, target: u8, moisture: u8, learning: bool, fault: bool) -> PodState {
-        pod_state(1, installed, target, moisture, &water, learning, fault)
+        pod_state(1, installed, target, moisture, &water, false, learning, fault)
     }
 
     #[test]
     fn pod_state_examples() {
-        let hold = Water::Hold { idx: 1, cycle: 1, start_s: 0, reads: 0, last: None, steady: 0, next_sample_s: 0 };
         assert_eq!(state(Water::Standby, false, 50, 50, false, true), PodState::Missing);
-        assert_eq!(state(Water::Evaluate { idx: 1, cycle: 0 }, true, 50, 10, true, false), PodState::Learning);
-        assert_eq!(state(Water::Evaluate { idx: 1, cycle: 0 }, true, 50, 10, false, true), PodState::Watering);
-        assert_eq!(state(hold, true, 50, 10, false, false), PodState::Soaking);
-        assert_eq!(state(Water::Evaluate { idx: 2, cycle: 0 }, true, 50, 10, false, true), PodState::Fault);
+        assert_eq!(state(Water::Evaluate { idx: 1 }, true, 50, 10, true, false), PodState::Learning);
+        assert_eq!(state(Water::Evaluate { idx: 1 }, true, 50, 10, false, true), PodState::Watering);
+        assert_eq!(pod_state(1, true, 50, 10, &Water::Evaluate { idx: 2 }, true, false, false), PodState::Soaking);
+        assert_eq!(state(Water::Evaluate { idx: 2 }, true, 50, 10, false, true), PodState::Fault);
         assert_eq!(state(Water::Standby, true, 0, 10, false, false), PodState::Off);
         assert_eq!(state(Water::Standby, true, 50, 50 - P_DEADBAND_PCT - 1, false, false), PodState::Low);
         assert_eq!(state(Water::Standby, true, 50, 50 - P_DEADBAND_PCT, false, false), PodState::Ok);
@@ -401,28 +496,114 @@ mod tests {
         assert!(pid.integral() > 0.0 || P_PID_KI == 0.0);
     }
 
-    // ---- next_pod ----
-    #[test]
-    fn no_installed_pods_means_standby() {
-        assert_eq!(next_pod(0, &[false; SENSORS], &mut Pid::new()), Water::Standby);
+    // ---- soak ----
+    /// Feed readings 1, 2, 3, ... (one per call) until settled; returns how many it took
+    fn readings_to_settle(values: &[u8]) -> Option<usize> {
+        let mut soak = Soak::new(0, 0);
+        for (k, &v) in values.iter().enumerate() {
+            if soak.step(k as u32, k as u32 + 1, Some(v)) {
+                return Some(k + 1);
+            }
+        }
+        None
     }
 
     #[test]
-    fn next_pod_skips_missing_pods() {
+    fn soak_settles_within_the_steady_band() {
+        let p = P_HOLD_STEADY_PCT;
+        // every reading moves by exactly the band: still counts as steady
+        let vals: [u8; 10] = core::array::from_fn(|k| 20 + k as u8 * p);
+        assert_eq!(readings_to_settle(&vals), Some(P_HOLD_STEADY_COUNT as usize + 1));
+    }
+
+    #[test]
+    fn soak_keeps_waiting_while_the_reading_climbs() {
+        let p = P_HOLD_STEADY_PCT;
+        let vals: [u8; 8] = core::array::from_fn(|k| 10 + k as u8 * (p + 1));
+        assert!(vals.len() > P_HOLD_STEADY_COUNT as usize + 1);
+        assert_eq!(readings_to_settle(&vals), None);
+    }
+
+    #[test]
+    fn soak_counts_each_reading_once() {
+        let mut soak = Soak::new(0, 0);
+        for t in 0..100 {
+            assert!(!soak.step(t, 1, Some(40)), "same reading counted again at {t} s");
+        }
+    }
+
+    #[test]
+    fn soak_gives_up_after_hold_max() {
+        let mut soak = Soak::new(100, 0);
+        assert!(!soak.step(100 + P_HOLD_MAX_S - 1, 0, Some(40)));
+        assert!(soak.step(100 + P_HOLD_MAX_S, 0, Some(40)));
+    }
+
+    #[test]
+    fn soak_without_sensor_is_ready_at_once() {
+        assert!(Soak::new(0, 0).step(0, 0, None));
+    }
+
+    // ---- run ----
+    #[test]
+    fn run_starts_with_the_installed_pods_ready() {
         let mut ok = [false; SENSORS];
         ok[2] = true; // only sensor 2 (R1 P3) plugged in
-        assert_eq!(next_pod(0, &ok, &mut Pid::new()), Water::Evaluate { idx: 2, cycle: 0 });
-        assert_eq!(next_pod(3, &ok, &mut Pid::new()), Water::Standby);
+        let mut run = Run::new();
+        run.start(&ok);
+        assert_eq!(run.next(0), Water::Evaluate { idx: 2 });
+        run.pods[2] = PodRun::Out;
+        assert_eq!(run.next(0), Water::Standby);
     }
 
     #[test]
-    fn next_pod_resets_the_pid() {
-        let mut pid = Pid::new();
-        for _ in 0..10 {
-            pid.update(40.0, 10.0, REF);
+    fn no_installed_pods_means_standby() {
+        let mut run = Run::new();
+        run.start(&[false; SENSORS]);
+        assert_eq!(run.next(0), Water::Standby);
+    }
+
+    #[test]
+    fn pump_serves_the_next_pod_while_one_soaks() {
+        let mut run = Run::new();
+        run.start(&[true; SENSORS]);
+        let first = run.next_ready(0).unwrap();
+        run.pods[first] = PodRun::Soak(Soak::new(0, 0));
+        // the next pod gets water, not the soaking one
+        assert!(matches!(run.next(first + 1), Water::Evaluate { idx } if idx != first));
+    }
+
+    #[test]
+    fn round_robin_wraps_around() {
+        let mut run = Run::new();
+        run.pods[0] = PodRun::Ready;
+        run.pods[PLANT_SLOTS - 1] = PodRun::Ready;
+        assert_eq!(run.next_ready(1), Some(PLANT_SLOTS - 1));
+        assert_eq!(run.next_ready(PLANT_SLOTS), Some(0)); // past the end: from the start
+    }
+
+    #[test]
+    fn wait_while_everyone_soaks_then_continue() {
+        let mut run = Run::new();
+        run.pods[1] = PodRun::Soak(Soak::new(0, 0));
+        assert_eq!(run.next(0), Water::Wait);
+        // readings that don't move: settles, pod 1 is ready again
+        for k in 1..=P_HOLD_STEADY_COUNT as u32 + 1 {
+            run.soak_step(k * P_HOLD_SAMPLE_S, k, |_| Some(40));
         }
-        next_pod(0, &[true; SENSORS], &mut pid);
-        let fresh = Pid::new().update(5.0, 45.0, REF);
-        assert_eq!(pid.update(5.0, 45.0, REF), fresh);
+        assert_eq!(run.pods[1], PodRun::Ready);
+        assert_eq!(run.next(0), Water::Evaluate { idx: 1 });
+    }
+
+    #[test]
+    fn new_run_resets_every_pid_and_cycle() {
+        let mut run = Run::new();
+        run.cycles[3] = 4;
+        for _ in 0..10 {
+            run.pids[3].update(40.0, 10.0, REF);
+        }
+        run.start(&[true; SENSORS]);
+        assert_eq!(run.cycles, [0; PLANT_SLOTS]);
+        assert_eq!(run.pids[3], Pid::new());
     }
 }

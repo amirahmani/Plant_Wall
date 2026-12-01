@@ -188,25 +188,31 @@ FESTWERT P_SLOWDOWN_MS
 END
 
 FESTWERT P_HOLD_SAMPLE_S
-   LANGNAME "Moisture reading interval during hold"
+   LANGNAME "Moisture reading interval while any pod soaks (other pods are watered meanwhile)"
    EINHEIT_W "s"
    WERT 10
 END
 
 FESTWERT P_HOLD_STEADY_PCT
-   LANGNAME "Max change between readings to count as steady"
+   LANGNAME "Max change between readings to count as steady (watering)"
+   EINHEIT_W "%"
+   WERT 5
+END
+
+FESTWERT P_LEARN_STEADY_PCT
+   LANGNAME "Max change between readings to count as steady (pot learning)"
    EINHEIT_W "%"
    WERT 1
 END
 
 FESTWERT P_HOLD_STEADY_COUNT
-   LANGNAME "Steady readings in a row to end hold"
+   LANGNAME "Steady readings in a row to end a soak"
    EINHEIT_W "-"
    WERT 3
 END
 
 FESTWERT P_HOLD_MAX_S
-   LANGNAME "Longest hold before evaluating anyway"
+   LANGNAME "Longest soak before evaluating anyway"
    EINHEIT_W "s"
    WERT 300
 END
@@ -275,12 +281,6 @@ FESTWERT P_LIGHT_DEFAULT_H
    LANGNAME "Grow light hours per day for a plant that was never set in PROFILE"
    EINHEIT_W "h"
    WERT 12
-END
-
-FESTWERT P_LIGHT_START_H
-   LANGNAME "Hour the grow lights turn on each day"
-   EINHEIT_W "h"
-   WERT 6
 END
 
 * ---------------------------------------------------------------

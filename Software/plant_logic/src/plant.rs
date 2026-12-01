@@ -1,5 +1,10 @@
 //! Per-plant user settings (set in MENU > PROFILE): water target, light hours,
-//! and the pot size learned in MENU > RELEARN. Plus the daily light window.
+//! and the pot size learned in MENU > RELEARN. Plus the daily grow light schedule.
+//!
+//! Grow lights: each pod's light hours start at the WATER TIME every day, so the
+//! lights come on together with the watering run. Whether a light is on is worked
+//! out from the time alone (no timer that has to be started), so after a power
+//! loss or any restart a light whose hours are still running comes straight back on.
 
 use crate::params::*;
 
@@ -64,6 +69,51 @@ pub fn light_down(hours: u8) -> u8 {
 /// `start` and lasts `len` seconds? Handles windows that cross midnight.
 pub fn in_daily_window(now: u32, start: u32, len: u32) -> bool {
     (now + SECONDS_PER_DAY - start) % SECONDS_PER_DAY < len
+}
+
+/// The clock the grow lights run on: (now, start of the light hours), both in
+/// seconds of the day.
+/// - Clock set (`tod` = Some): the light hours start at the WATER TIME.
+/// - Clock not set (lost on power loss): there is no time of day, so the light
+///   hours start at power-up, which is also when the fallback watering run starts.
+pub fn light_clock(tod: Option<u32>, uptime_s: u32, water_time: (u8, u8)) -> (u32, u32) {
+    match tod {
+        Some(t) => (t % SECONDS_PER_DAY, water_time.0 as u32 * 3600 + water_time.1 as u32 * 60),
+        None => (uptime_s % SECONDS_PER_DAY, 0),
+    }
+}
+
+/// A grow light right now (for the switch and the main screen)
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Light {
+    NoPod,          // pod not installed: light stays off
+    Off,            // light hours set to OFF in PROFILE
+    AllDay,         // 24 h: always on
+    On { left_s: u32 },   // on, this many seconds of light left today
+    Wait { in_s: u32 },   // off, comes on in this many seconds
+}
+
+impl Light {
+    pub fn is_on(self) -> bool {
+        matches!(self, Light::AllDay | Light::On { .. })
+    }
+}
+
+/// Grow light state from the light clock (`light_clock`) and the pod's light hours
+pub fn light_state(installed: bool, now: u32, start: u32, light_h: u8) -> Light {
+    let len = light_h as u32 * 3600;
+    let into = (now + SECONDS_PER_DAY - start) % SECONDS_PER_DAY; // time since the light hours started
+    if !installed {
+        Light::NoPod
+    } else if light_h == 0 {
+        Light::Off
+    } else if len >= SECONDS_PER_DAY {
+        Light::AllDay
+    } else if into < len {
+        Light::On { left_s: len - into }
+    } else {
+        Light::Wait { in_s: SECONDS_PER_DAY - into }
+    }
 }
 
 #[cfg(test)]
@@ -131,6 +181,90 @@ mod tests {
     fn full_day_window_is_always_on() {
         for h in 0..24 {
             assert!(in_daily_window(h * H, 7 * H, 24 * H));
+        }
+    }
+
+    // ---- grow light schedule ----
+    const M: u32 = 60;
+
+    /// Light state with the clock set: water time `wt`, now `now`
+    fn at(now: u32, wt: (u8, u8), light_h: u8) -> Light {
+        let (n, s) = light_clock(Some(now), 0, wt);
+        light_state(true, n, s, light_h)
+    }
+
+    #[test]
+    fn lights_start_at_the_water_time() {
+        assert_eq!(at(9 * H - 1, (9, 0), 12), Light::Wait { in_s: 1 });
+        assert_eq!(at(9 * H, (9, 0), 12), Light::On { left_s: 12 * H });
+        assert_eq!(at(21 * H - 1, (9, 0), 12), Light::On { left_s: 1 });
+        assert_eq!(at(21 * H, (9, 0), 12), Light::Wait { in_s: 12 * H });
+    }
+
+    #[test]
+    fn lights_follow_minutes_of_the_water_time() {
+        assert!(!at(18 * H + 29 * M, (18, 30), 2).is_on());
+        assert!(at(18 * H + 30 * M, (18, 30), 2).is_on());
+        assert!(at(20 * H + 29 * M, (18, 30), 2).is_on());
+        assert!(!at(20 * H + 30 * M, (18, 30), 2).is_on());
+    }
+
+    #[test]
+    fn lights_on_while_soaking_after_an_evening_watering() {
+        // Water time 20:00 (lights used to start at a fixed 06:00 and stayed off here)
+        assert_eq!(at(20 * H + 5 * M, (20, 0), 12), Light::On { left_s: 12 * H - 5 * M });
+    }
+
+    #[test]
+    fn light_hours_can_run_past_midnight() {
+        assert!(at(23 * H, (20, 0), 8).is_on());
+        assert_eq!(at(3 * H, (20, 0), 8), Light::On { left_s: H });
+        assert_eq!(at(4 * H, (20, 0), 8), Light::Wait { in_s: 16 * H });
+    }
+
+    #[test]
+    fn restart_inside_the_light_hours_turns_the_light_straight_back_on() {
+        // Nothing is remembered: the same time always gives the same answer,
+        // whether the board has been running all day or just restarted.
+        for now in [9 * H, 10 * H, 15 * H + 17 * M, 20 * H + 59 * M] {
+            assert!(at(now, (9, 0), 12).is_on(), "{now}");
+        }
+    }
+
+    #[test]
+    fn clock_lost_lights_start_at_power_up() {
+        // Clock lost in a power loss: light hours count from power-up
+        let light = |uptime: u32| {
+            let (n, s) = light_clock(None, uptime, (9, 0));
+            light_state(true, n, s, 12)
+        };
+        assert_eq!(light(0), Light::On { left_s: 12 * H });
+        assert!(light(12 * H - 1).is_on());
+        assert_eq!(light(12 * H), Light::Wait { in_s: 12 * H });
+        assert!(light(24 * H).is_on()); // and again the next day
+    }
+
+    #[test]
+    fn light_off_all_day_and_no_pod() {
+        assert_eq!(at(10 * H, (9, 0), 0), Light::Off);
+        assert_eq!(at(3 * H, (9, 0), 24), Light::AllDay);
+        assert!(Light::AllDay.is_on());
+        assert!(!Light::Off.is_on());
+        let (n, s) = light_clock(Some(10 * H), 0, (9, 0));
+        assert_eq!(light_state(false, n, s, 12), Light::NoPod);
+        assert!(!Light::NoPod.is_on());
+    }
+
+    #[test]
+    fn light_countdown_always_adds_up_to_a_day() {
+        for light_h in 1..24u8 {
+            for now in (0..SECONDS_PER_DAY).step_by(397) {
+                match at(now, (7, 45), light_h) {
+                    Light::On { left_s } => assert!(left_s > 0 && left_s <= light_h as u32 * H),
+                    Light::Wait { in_s } => assert!(in_s > 0 && in_s <= (24 - light_h as u32) * H),
+                    other => panic!("{other:?} at {now} s, {light_h} h"),
+                }
+            }
         }
     }
 }

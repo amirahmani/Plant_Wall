@@ -39,7 +39,8 @@ signal_group! {
     ///                5 sys check, 6 sys result, 7 calibrate, 8 set time, 9 profile,
     ///                10 time menu, 11 faults, 12 manual, 13 learn pick, 14 learning,
     ///                15 learn result
-    /// `water_state`: 0 standby, 1 evaluate, 2 pre-control, 3 flow active, 4 slowdown, 5 hold
+    /// `water_state`: 0 standby, 1 evaluate, 2 pre-control, 3 flow active, 4 slowdown,
+    ///                5 wait (pump idle, every pod left in the run is soaking)
     /// `fault_top`:   most severe active fault, 0 none, else position in FAULT_KINDS + 1:
     ///                1 leak, 2 no flow, 3 low water, 4 valve bad, 5 save fail,
     ///                6 not wet, 7 no sensor, 8 learn fail, 9 overrun, 10 no clock
@@ -47,8 +48,8 @@ signal_group! {
     ///                4 slowdown, 5 soak, 6 done
     pub struct ControlTrace, tag = b'C', period_ms = 100 {
         mode: u8, "enum";                  // HMI screen
-        water_state: u8, "enum";           // watering state machine
-        water_pod: u8, "idx";              // plant slot being watered (255 = none)
+        water_state: u8, "enum";           // watering state machine (the pump)
+        water_pod: u8, "idx";              // plant slot at the pump (255 = none)
         water_cycle: u8, "count";          // doses given to that pod in this run
         dose_ml: u16, "mL";                // last PID output
         pid_i_ml: u16, "mL";               // PID integral term

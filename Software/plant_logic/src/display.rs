@@ -9,7 +9,7 @@ use crate::faults::{FaultKind, FaultLine};
 use crate::layout::{cal_entry, row_plant, MAX_PLANTS, PLANTS_PER_ROW, ROWS, SENSORS};
 use crate::learn::{Learn, LearnError, Phase};
 use crate::manual::{manual_label, ManualItem};
-use crate::plant::PlantCfg;
+use crate::plant::{Light, PlantCfg};
 use crate::sensors::{ADC_MAX, ADC_VREF};
 
 pub const LCD_COLS: usize = 16;
@@ -85,6 +85,53 @@ pub fn main_text(row: usize, plant: usize, act: Option<u8>, target: u8, state: P
     t.pad_to(14);
     let _ = t.write_str(state.text());
     t
+}
+
+/// What line 1 of the main screen shows: it takes turns every 2 s between the
+/// header, the selected plant's grow light, and the worst fault (if any).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum MainTop {
+    Header,
+    Light,
+    Fault,
+}
+
+pub fn main_top(seconds: u32, has_fault: bool) -> MainTop {
+    let turns: &[MainTop] = if has_fault {
+        &[MainTop::Header, MainTop::Light, MainTop::Fault]
+    } else {
+        &[MainTop::Header, MainTop::Light]
+    };
+    turns[(seconds / 2) as usize % turns.len()]
+}
+
+/// Grow light of the selected plant, for line 1 of the main screen:
+///   "LT ON  5h03 LEFT"   on, light left today
+///   "LT ON IN  6h57"     off, comes on in
+///   "LT ON ALL DAY"      24 h      "LT OFF"   OFF in PROFILE
+///   "LT OFF: NO POD"     pod not installed
+pub fn light_text(light: Light) -> Text {
+    let mut t = Text::new();
+    let _ = match light {
+        Light::NoPod => t.write_str("LT OFF: NO POD"),
+        Light::Off => t.write_str("LT OFF"),
+        Light::AllDay => t.write_str("LT ON ALL DAY"),
+        Light::On { left_s } => write!(t, "LT ON {:>5} LEFT", HMin(left_s)),
+        Light::Wait { in_s } => write!(t, "LT ON IN {:>5}", HMin(in_s)),
+    };
+    t
+}
+
+/// Duration as "5h03" (rounded up to the minute, so it never shows 0h00 while running)
+struct HMin(u32);
+
+impl core::fmt::Display for HMin {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        let min = self.0.div_ceil(60);
+        let mut buf = Text::new();
+        let _ = write!(buf, "{}h{:02}", min / 60, min % 60);
+        f.pad(buf.as_str())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -330,6 +377,41 @@ mod tests {
     use super::*;
     use crate::faults::{Faults, FAULT_KINDS};
     use crate::manual::{manual_item, MANUAL_COUNT};
+
+    // ---- grow light on the main screen ----
+    const H: u32 = 3600;
+
+    #[test]
+    fn light_texts() {
+        assert_eq!(light_text(Light::On { left_s: 5 * H + 3 * 60 }).as_str(), "LT ON  5h03 LEFT");
+        assert_eq!(light_text(Light::On { left_s: 23 * H + 59 * 60 }).as_str(), "LT ON 23h59 LEFT");
+        assert_eq!(light_text(Light::On { left_s: 1 }).as_str(), "LT ON  0h01 LEFT");
+        assert_eq!(light_text(Light::Wait { in_s: 6 * H + 57 * 60 }).as_str(), "LT ON IN  6h57");
+        assert_eq!(light_text(Light::AllDay).as_str(), "LT ON ALL DAY");
+        assert_eq!(light_text(Light::Off).as_str(), "LT OFF");
+        assert_eq!(light_text(Light::NoPod).as_str(), "LT OFF: NO POD");
+    }
+
+    #[test]
+    fn light_text_always_fits() {
+        // Text cuts anything past 16 chars, so check the ends survived
+        for s in (1..=24 * H).step_by(59) {
+            let on = light_text(Light::On { left_s: s });
+            assert!(on.as_str().ends_with(" LEFT"), "{s} s -> {:?}", on.as_str());
+            let wait = light_text(Light::Wait { in_s: s });
+            let w = wait.as_str();
+            assert!(w.len() < LCD_COLS && w.as_bytes()[w.len() - 3] == b'h', "{s} s -> {w:?}");
+        }
+    }
+
+    #[test]
+    fn main_top_takes_turns() {
+        let seq: [MainTop; 4] = core::array::from_fn(|k| main_top(k as u32 * 2, false));
+        assert_eq!(seq, [MainTop::Header, MainTop::Light, MainTop::Header, MainTop::Light]);
+        let seq: [MainTop; 3] = core::array::from_fn(|k| main_top(k as u32 * 2, true));
+        assert_eq!(seq, [MainTop::Header, MainTop::Light, MainTop::Fault]);
+        assert_eq!(main_top(1, true), MainTop::Header); // each turn lasts 2 s
+    }
 
     #[test]
     fn text_is_cut_at_16_chars() {

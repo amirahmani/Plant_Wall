@@ -71,4 +71,3 @@ const _: () = assert!(P_ML_PER_PCT > 0.0, "ML_PER_PCT must be above 0");
 const _: () = assert!(P_LEARN_MAX_DOSES > 0, "LEARN_MAX_DOSES must be at least 1");
 const _: () = assert!(P_LEARN_MIN_RISE_PCT > 0, "LEARN_MIN_RISE_PCT must be at least 1");
 const _: () = assert!(P_LEARN_MAX_START_PCT < 100, "LEARN_MAX_START_PCT must leave room to rise");
-const _: () = assert!(P_LIGHT_START_H < 24, "LIGHT_START_H must be 0..=23");

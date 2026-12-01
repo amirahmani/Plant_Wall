@@ -53,7 +53,6 @@ const TYPES: &[(&str, &str)] = &[
     ("P_LEARN_MIN_RISE_PCT", "u8"),
     ("P_LEARN_MAX_START_PCT", "u8"),
     ("P_MANUAL_PUMP_MAX_S", "u32"),
-    ("P_LIGHT_START_H", "u8"),
     ("P_JOY_MAX_OFFSET", "u16"),
     ("P_FS_JOY_RESET", "u8"),
     ("P_PID_KP", "f32"), 
@@ -68,6 +67,7 @@ const TYPES: &[(&str, &str)] = &[
     ("P_SLOWDOWN_MS", "u32"),
     ("P_HOLD_SAMPLE_S", "u32"),
     ("P_HOLD_STEADY_PCT", "u8"),
+    ("P_LEARN_STEADY_PCT", "u8"),
     ("P_HOLD_STEADY_COUNT", "u8"), 
     ("P_HOLD_MAX_S", "u32"),
     ("P_LEVEL_DEBOUNCE_MS", "u32")
