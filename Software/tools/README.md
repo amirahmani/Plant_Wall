@@ -17,7 +17,7 @@ Leave the adapter's TX and power pins unconnected. On Linux it shows up as
 | Rate   | File           | What                                                        |
 |--------|----------------|-------------------------------------------------------------|
 | 10 ms  | `F_10ms.csv`   | joystick X/Y + direction, button, level switch, flow pulses |
-| 100 ms | `C_100ms.csv`  | HMI mode, watering state, PID dose + integral, pump, valves, LED, moisture raw + %, sensor detected/usable, faults, overruns |
+| 100 ms | `C_100ms.csv`  | HMI mode, watering state, PID dose + integral, pump + PWM duty, valves, LED, moisture raw + %, sensor detected/usable, faults, overruns |
 | 1 s    | `S_1000ms.csv` | uptime, time of day, flow rate, total water, lights, user water/light settings |
 
 The full list, with units and the meaning of every `enum` code, is in

@@ -176,9 +176,81 @@ FESTWERT P_MAX_CYCLES
 END
 
 FESTWERT P_PRECONTROL_MS
-   LANGNAME "Pump run time before the valve opens"
+   LANGNAME "Pump run time (full power) before the valve opens"
+   EINHEIT_W "ms"
+   WERT 1000
+END
+
+FESTWERT P_PUMP_KICK_MS
+   LANGNAME "Full power after the valve opens; the flow here is the full flow"
    EINHEIT_W "ms"
    WERT 500
+END
+
+FESTWERT P_PUMP_TARGET_FLOW_PCT
+   LANGNAME "PWM regulates the flow to this share of the saved full flow"
+   EINHEIT_W "%"
+   WERT 60
+END
+
+FESTWERT P_PUMP_PWM_START_PCT
+   LANGNAME "PWM duty when PWM starts (after the kick)"
+   EINHEIT_W "%"
+   WERT 60
+END
+
+FESTWERT P_PUMP_PWM_MIN_PCT
+   LANGNAME "Lowest PWM duty (so the pump never stalls)"
+   EINHEIT_W "%"
+   WERT 20
+END
+
+FESTWERT P_PUMP_PWM_GAIN
+   LANGNAME "Duty change per check: % duty per % flow error"
+   EINHEIT_W "-"
+   WERT 0.5
+END
+
+FESTWERT P_PUMP_PWM_STUCK_MS
+   LANGNAME "PEAK HIGH fault: PWM duty stuck at 100 % (not cycling) this long"
+   EINHEIT_W "ms"
+   WERT 3000
+END
+
+FESTWERT P_PUMP_PWM_CHECK_MS
+   LANGNAME "How often the PWM duty is adjusted"
+   EINHEIT_W "ms"
+   WERT 500
+END
+
+FESTWERT P_FULL_FLOW_STEADY_MS
+   LANGNAME "Full flow: full power flow must be steady this long to be saved"
+   EINHEIT_W "ms"
+   WERT 500
+END
+
+FESTWERT P_FULL_FLOW_BAND_PCT
+   LANGNAME "Full flow: steady = fastest within this of the slowest"
+   EINHEIT_W "%"
+   WERT 20
+END
+
+FESTWERT P_FULL_FLOW_CHECK_S
+   LANGNAME "RELEARN flow check: longest wait for a steady flow"
+   EINHEIT_W "s"
+   WERT 10
+END
+
+FESTWERT P_FULL_FLOW_MIN_SENSORS
+   LANGNAME "RELEARN flow check runs with at least this many sensors plugged in"
+   EINHEIT_W "-"
+   WERT 4
+END
+
+FESTWERT P_PUMP_PWM_HZ
+   LANGNAME "Pump PWM frequency (1 kHz for the slow 1N4007 flyback diode; 20 kHz with a fast one)"
+   EINHEIT_W "Hz"
+   WERT 1000
 END
 
 FESTWERT P_SLOWDOWN_MS

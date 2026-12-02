@@ -16,9 +16,10 @@
 //!      |  dose needed                  | at target / OFF -> pod leaves the run
 //!      v                               | max cycles used -> NOT WET fault, leaves the run
 //!   ACTIVE
-//!     PRE-CONTROL  pump on, valve closed, P_PRECONTROL_MS to build pressure
+//!     PRE-CONTROL  pump at full power, valve closed, P_PRECONTROL_MS (1 s) to build pressure
 //!     FLOW ACTIVE  valve open until the flow meter counts the dose
-//!                  (also stops on P_PUMP_MAX_S, no flow -> NO FLOW fault, or pod unplugged)
+//!                  (also stops on P_PUMP_MAX_S, no flow -> NO FLOW fault, or pod unplugged).
+//!                  Pump: 0.5 s full power, then PWM while the flow holds up (pump.rs)
 //!      v
 //!   SLOWDOWN     valve closes, P_SLOWDOWN_MS later the pump stops; the pod SOAKS
 //!      v
@@ -57,7 +58,7 @@
 //! The state machine is stepped every 100 ms (in the firmware), so the display,
 //! joystick and flow meter keep running the whole time.
 
-use crate::layout::{sensor_valve, PLANT_SLOTS, SENSORS};
+use crate::layout::{flow_check_slots, sensor_valve, PLANT_SLOTS, SENSORS};
 use crate::params::*;
 
 /// ACTIVE substates
@@ -199,6 +200,15 @@ impl Run {
             if let PodRun::Soak(mut soak) = self.pods[i] {
                 self.pods[i] = if soak.step(now_s, reads, pct(i)) { PodRun::Ready } else { PodRun::Soak(soak) };
             }
+        }
+    }
+
+    /// First READY pod in FLOW_CHECK_ORDER (a run with no full flow saved starts
+    /// there, so it is learned on a preferred pod), else the usual order
+    pub fn first_for_flow_learning(&self) -> Water {
+        match flow_check_slots(|i| self.pods[i] == PodRun::Ready).next() {
+            Some(idx) => Water::Evaluate { idx },
+            None => self.next(0),
         }
     }
 
@@ -593,6 +603,15 @@ mod tests {
         }
         assert_eq!(run.pods[1], PodRun::Ready);
         assert_eq!(run.next(0), Water::Evaluate { idx: 1 });
+    }
+
+    #[test]
+    fn flow_learning_run_starts_at_r1p3() {
+        let mut run = Run::new();
+        run.start(&[true; SENSORS]);
+        assert_eq!(run.first_for_flow_learning(), Water::Evaluate { idx: 2 }); // R1 P3
+        run.pods[2] = PodRun::Out;
+        assert_eq!(run.first_for_flow_learning(), Water::Evaluate { idx: 1 }); // R1 P2
     }
 
     #[test]

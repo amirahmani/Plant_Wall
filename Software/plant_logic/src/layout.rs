@@ -68,6 +68,20 @@ const _: () = assert!(layout_ok(), "LAYOUT error: check PLANTS_PER_ROW, SENSOR_O
 // Plants are numbered row by row: index = row * MAX_PLANTS + plant
 pub const PLANT_SLOTS: usize = ROWS * MAX_PLANTS;
 
+/// Plants to measure the full flow with, most preferred first (row, plant), 0-based:
+/// R1 P3, R1 P2, R2 P3, R1 P1, R2 P2, R2 P1. RELEARN uses the first two that are
+/// plugged in; a watering run with no full flow saved starts at the first one ready.
+pub const FLOW_CHECK_ORDER: [(usize, usize); 6] = [(0, 2), (0, 1), (1, 2), (0, 0), (1, 1), (1, 0)];
+
+/// Plant slots in FLOW_CHECK_ORDER for which `ok(slot)` holds
+pub fn flow_check_slots(ok: impl Fn(usize) -> bool) -> impl Iterator<Item = usize> {
+    FLOW_CHECK_ORDER
+        .into_iter()
+        .filter(|&(r, p)| r < ROWS && p < PLANTS_PER_ROW[r])
+        .map(|(r, p)| r * MAX_PLANTS + p)
+        .filter(move |&i| ok(i))
+}
+
 pub fn row_plant(idx: usize) -> (usize, usize) {
     (idx / MAX_PLANTS, idx % MAX_PLANTS)
 }
@@ -176,6 +190,29 @@ mod tests {
     use super::*;
 
     const ALL_OK: [bool; SENSORS] = [true; SENSORS];
+
+    #[test]
+    fn flow_check_order_is_every_plant_once() {
+        let mut seen = [false; PLANT_SLOTS];
+        for i in flow_check_slots(|_| true) {
+            assert!(!seen[i], "slot {i} twice");
+            seen[i] = true;
+        }
+        assert!(seen.iter().all(|&s| s), "{seen:?}");
+    }
+
+    #[test]
+    fn flow_check_order_prefers_r1p3_then_r1p2() {
+        let mut it = flow_check_slots(|_| true);
+        assert_eq!(it.next().map(row_plant), Some((0, 2)));
+        assert_eq!(it.next().map(row_plant), Some((0, 1)));
+        // R1 P3 missing: R1 P2 and R2 P3 are used
+        let two: [Option<usize>; 2] = {
+            let mut it = flow_check_slots(|i| row_plant(i) != (0, 2));
+            [it.next(), it.next()]
+        };
+        assert_eq!(two.map(|s| s.map(row_plant)), [Some((0, 1)), Some((1, 2))]);
+    }
     const NONE_OK: [bool; SENSORS] = [false; SENSORS];
 
     #[test]

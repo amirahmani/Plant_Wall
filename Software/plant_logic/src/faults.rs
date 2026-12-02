@@ -16,7 +16,7 @@
 //! | NOT WET    | 3   | yes     | max doses given, still below target / pod reaches target |
 //! | NO SENSOR  | 3   | yes     | a sensor that was plugged in since power-on is gone    |
 //! | LRN FAIL   | 3   | yes     | pot learning failed / next learning of that pod works  |
-//! | OVERRUN    | 4   | no      | a 10 ms tick ran late in the last minute               |
+//! | PEAK HIGH  | 3   | yes     | pump PWM not cycling: duty stuck at 100 % for P_PUMP_PWM_STUCK_MS because the flow can't reach its target (saved full flow too high for this valve; RELEARN re-measures it) / next dose to that pod regulates |
 //! | NO CLOCK   | 4   | no      | time of day not set (after a power loss)               |
 //!
 //! The case LED: fast flash for severity 1-2, slow blink for 3, off for 4 only.
@@ -38,7 +38,7 @@ pub enum FaultKind {
     NotWet,
     NoSensor,
     LearnFail,
-    Overrun,
+    PeakHigh,
     NoClock,
 }
 
@@ -52,7 +52,7 @@ pub const FAULT_KINDS: [FaultKind; 10] = [
     FaultKind::NotWet,
     FaultKind::NoSensor,
     FaultKind::LearnFail,
-    FaultKind::Overrun,
+    FaultKind::PeakHigh,
     FaultKind::NoClock,
 ];
 
@@ -61,8 +61,8 @@ impl FaultKind {
         match self {
             FaultKind::Leak | FaultKind::NoFlow => SEV_CRITICAL,
             FaultKind::LowWater | FaultKind::ValveBad | FaultKind::SaveFail => SEV_HIGH,
-            FaultKind::NotWet | FaultKind::NoSensor | FaultKind::LearnFail => SEV_WARNING,
-            FaultKind::Overrun | FaultKind::NoClock => SEV_INFO,
+            FaultKind::NotWet | FaultKind::NoSensor | FaultKind::LearnFail | FaultKind::PeakHigh => SEV_WARNING,
+            FaultKind::NoClock => SEV_INFO,
         }
     }
 
@@ -77,14 +77,17 @@ impl FaultKind {
             FaultKind::NotWet => "NOT WET",
             FaultKind::NoSensor => "NO SENSOR",
             FaultKind::LearnFail => "LRN FAIL",
-            FaultKind::Overrun => "OVERRUN",
+            FaultKind::PeakHigh => "PEAK HIGH",
             FaultKind::NoClock => "NO CLOCK",
         }
     }
 
     /// Faults that belong to one plant (shown with its R#P#)
     pub fn per_pod(self) -> bool {
-        matches!(self, FaultKind::NoFlow | FaultKind::ValveBad | FaultKind::NotWet | FaultKind::NoSensor | FaultKind::LearnFail)
+        matches!(
+            self,
+            FaultKind::NoFlow | FaultKind::ValveBad | FaultKind::NotWet | FaultKind::NoSensor | FaultKind::LearnFail | FaultKind::PeakHigh
+        )
     }
 
     /// Code for the trace: position in FAULT_KINDS + 1 (0 = no fault)

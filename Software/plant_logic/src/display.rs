@@ -87,22 +87,36 @@ pub fn main_text(row: usize, plant: usize, act: Option<u8>, target: u8, state: P
     t
 }
 
+// ---------------------------------------------------------------------------
+// RELEARN result, line 1: pods found, joystick, and the full flow check
+//   "PODS:4 JOY:OK"      no flow check (3 sensors or fewer plugged in)
+//   "P4 JOY:OK  2.31L"   flow check found 2.31 L/min (saved, overwrites)
+//   "P4 JOY:ERR FL:X"    flow check saw no steady flow
+// `flow` = None: no check ran; Some(None): no steady flow; Some(Some(lpm))
+// ---------------------------------------------------------------------------
+pub fn relearn_title(found: usize, joy_ok: bool, flow: Option<Option<f32>>) -> Text {
+    let mut t = Text::new();
+    let joy = if joy_ok { "OK" } else { "ERR" };
+    let _ = match flow {
+        None => write!(t, "PODS:{} JOY:{}", found, joy),
+        Some(None) => write!(t, "P{} JOY:{:<3} FL:X", found, joy),
+        Some(Some(lpm)) if lpm < 10.0 => write!(t, "P{} JOY:{:<3} {:.2}L", found, joy, lpm),
+        Some(Some(lpm)) => write!(t, "P{} JOY:{:<3} {:.1}L", found, joy, lpm.min(99.9)),
+    };
+    t
+}
+
 /// What line 1 of the main screen shows: it takes turns every 2 s between the
-/// header, the selected plant's grow light, and the worst fault (if any).
+/// header and the selected plant's grow light. (Faults are only on the FAULTS
+/// screen and the case LED.)
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum MainTop {
     Header,
     Light,
-    Fault,
 }
 
-pub fn main_top(seconds: u32, has_fault: bool) -> MainTop {
-    let turns: &[MainTop] = if has_fault {
-        &[MainTop::Header, MainTop::Light, MainTop::Fault]
-    } else {
-        &[MainTop::Header, MainTop::Light]
-    };
-    turns[(seconds / 2) as usize % turns.len()]
+pub fn main_top(seconds: u32) -> MainTop {
+    if (seconds / 2) % 2 == 0 { MainTop::Header } else { MainTop::Light }
 }
 
 /// Grow light of the selected plant, for line 1 of the main screen:
@@ -405,12 +419,23 @@ mod tests {
     }
 
     #[test]
+    fn relearn_titles() {
+        assert_eq!(relearn_title(3, true, None).as_str(), "PODS:3 JOY:OK");
+        assert_eq!(relearn_title(4, true, Some(Some(2.314))).as_str(), "P4 JOY:OK  2.31L");
+        assert_eq!(relearn_title(6, false, Some(Some(12.34))).as_str(), "P6 JOY:ERR 12.3L");
+        assert_eq!(relearn_title(5, false, Some(None)).as_str(), "P5 JOY:ERR FL:X");
+        // never cut off
+        for lpm in [0.01f32, 9.99, 10.0, 99.9, 500.0] {
+            let t = relearn_title(6, false, Some(Some(lpm)));
+            assert!(t.as_str().ends_with('L') && t.as_str().len() <= LCD_COLS, "{:?}", t.as_str());
+        }
+    }
+
+    #[test]
     fn main_top_takes_turns() {
-        let seq: [MainTop; 4] = core::array::from_fn(|k| main_top(k as u32 * 2, false));
+        let seq: [MainTop; 4] = core::array::from_fn(|k| main_top(k as u32 * 2));
         assert_eq!(seq, [MainTop::Header, MainTop::Light, MainTop::Header, MainTop::Light]);
-        let seq: [MainTop; 3] = core::array::from_fn(|k| main_top(k as u32 * 2, true));
-        assert_eq!(seq, [MainTop::Header, MainTop::Light, MainTop::Fault]);
-        assert_eq!(main_top(1, true), MainTop::Header); // each turn lasts 2 s
+        assert_eq!(main_top(1), MainTop::Header); // each turn lasts 2 s
     }
 
     #[test]

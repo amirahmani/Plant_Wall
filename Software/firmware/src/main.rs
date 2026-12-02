@@ -94,9 +94,21 @@ Valves (GPIO out, HIGH = open)
   - Valve Row 2 Plant 2 connected to A9 w/ MOSFET
   - Valve Row 2 Plant 3 connected to A10 w/ MOSFET
   - 12V input, flyback diode across each valve coil
-Motor / pump (GPIO out, HIGH = on)
+Motor / pump (PWM out, TIM2 CH2, P_PUMP_PWM_HZ = 1 kHz, HIGH = on)
   - Motor connected to B3 w/ MOSFET
-  - 12V input
+  - 12V input, flyback diode across the motor: 1N4007 (DO-41), band to +12V.
+    It is a slow rectifier, so the PWM runs at 1 kHz (audible whine, accepted);
+    with a fast diode (UF4007, 1N5819, SS34) it could go back to 20 kHz.
+  - Watering dose: 1 s full power with the valve closed, valve opens, 0.5 s full
+    power, then the PWM duty is regulated so the flow is 60% of the saved full
+    flow (plant_logic/src/pump.rs). SYS CHECK, MANUAL and pot learning always
+    run it at full power.
+  - Full flow (saved): full power flow, steady 0.5 s within 20%. Raised whenever
+    a dose runs at full power and flows more; with none saved, the first dose of
+    a run stays at full power until it has one. RELEARN measures it with 2 valves
+    open (more than 3 sensors plugged in) and always overwrites it.
+  - PEAK HIGH fault: the PWM duty stuck at 100% (not cycling) for 3 s because the
+    flow can't reach 60% of the saved full flow, i.e. the saved peak is too high.
 Grow lights, one per pod (GPIO out, HIGH = on). On for the pod's light hours
 per day (0-24, set in PROFILE), starting at the WATER TIME. Worked out from the
 time every second, so after a restart a light still inside its hours comes back
@@ -120,9 +132,9 @@ Water level sensor (limit / float switch in the reservoir)
 
 Screens (all text is built and unit-tested in plant_logic/src/display.rs):
 
-  MAIN         "R# P# ACT TGT SM"   line 1 takes turns every 2 s: this header,
+  MAIN         "R# P# ACT TGT SM"   line 1 takes turns every 2 s: this header and
                "R1 P2 42% 50% OK"   the plant's grow light ("LT ON  5h03 LEFT" /
-                                    "LT ON IN  6h57"), and the worst fault if any
+                                    "LT ON IN  6h57"). Faults: MENU > FAULTS + case LED
                ACT = moisture now, TGT = target, SM = state:
                  OK at target   LO below target (watered at the water time)
                  WT watering    SK soaking in   LN pot learning
@@ -135,7 +147,10 @@ Screens (all text is built and unit-tested in plant_logic/src/display.rs):
                hours (0-24 h, OFF; new plants start at 12 h). Left/right moves
                between plant / water / light, up/down changes it. Saved at once.
     RELEARN    re-reads all sensors and shows which pods are found (and learns the
-               joystick center with P_FS_JOY_RESET = 1). Click then picks a plant
+               joystick center with P_FS_JOY_RESET = 1). With more than 3 sensors
+               plugged in it then checks the full flow: pump at full power with 2
+               valves open (first two plugged-in pods of R1P3, R1P2, R2P3, R1P1,
+               R2P2, R2P1), saved (overwrites). Hold the button to abort. Click then picks a plant
                to learn its pot size: water is given in steps until the soil
                reading rises, giving mL per % (see plant_logic/src/learn.rs).
                Plants never learned use P_POT_ML_PER_PCT (a large pot).
@@ -208,8 +223,6 @@ const MIN_COL: u8 = 8;
 // PARAMETER!! (move when .dcm integrated)
 const FLOW_SHOW_MIN_LPM: f32 = 0.05;
 
-// An OVERRUN fault stays active this long after the last late tick
-const OVERRUN_FAULT_S: u32 = 60;
 
 // ---------------------------------------------------------------
 // Flow meter: counted in the EXTI interrupt
@@ -217,6 +230,8 @@ const OVERRUN_FAULT_S: u32 = 60;
 
 // Total pulses since power-on. Atomic, so the interrupt and main loop can share it safely.
 static FLOW_PULSES: AtomicU32 = AtomicU32::new(0);
+// Cycle counter (DWT) at the latest pulse, to time the flow rate pulse to pulse
+static FLOW_LAST_CYC: AtomicU32 = AtomicU32::new(0);
 
 // The pin is kept here so the interrupt can clear its pending flag.
 static FLOW_PIN: Mutex<RefCell<Option<Pin<'A', 8>>>> = Mutex::new(RefCell::new(None));
@@ -224,12 +239,26 @@ static FLOW_PIN: Mutex<RefCell<Option<Pin<'A', 8>>>> = Mutex::new(RefCell::new(N
 // PA8 is on EXTI line 8, which shares the EXTI9_5 interrupt (lines 5..9)
 #[interrupt]
 fn EXTI9_5() {
-    FLOW_PULSES.fetch_add(1, Ordering::Relaxed);
+    // Time first, then count: flow_mark() relies on this order
+    FLOW_LAST_CYC.store(DWT::cycle_count(), Ordering::SeqCst);
+    FLOW_PULSES.fetch_add(1, Ordering::SeqCst);
     cortex_m::interrupt::free(|cs| {
         if let Some(pin) = FLOW_PIN.borrow(cs).borrow_mut().as_mut() {
             pin.clear_interrupt_pending_bit();
         }
     });
+}
+
+/// Pulse count and the time of that pulse, read as a matching pair: if a pulse
+/// arrives in between, the count changes and it reads again.
+fn flow_mark() -> PulseMark {
+    loop {
+        let pulses = FLOW_PULSES.load(Ordering::SeqCst);
+        let cyc = FLOW_LAST_CYC.load(Ordering::SeqCst);
+        if FLOW_PULSES.load(Ordering::SeqCst) == pulses {
+            return PulseMark { pulses, cyc };
+        }
+    }
 }
 
 // Unmasking an interrupt in the NVIC is marked unsafe because it can break
@@ -340,6 +369,7 @@ enum Mode {
     Profile { idx: usize, field: PField },
     Relearn { reads: u32, start_n: u32 }, // waiting for a fresh sensor reading + joystick samples
     RelearnResult,
+    FlowCheck { pods: [usize; 2] }, // RELEARN full flow check, these two valves open (state in `flow_check`)
     LearnPick { idx: usize },
     Learning,    // pot learning running (state in `learn`)
     LearnResult, // result in `learn`
@@ -371,6 +401,7 @@ impl Mode {
             Mode::LearnPick { .. } => 13,
             Mode::Learning => 14,
             Mode::LearnResult => 15,
+            Mode::FlowCheck { .. } => 16,
         }
     }
 }
@@ -381,6 +412,36 @@ fn send_trace(line: &Line<LINE_MAX>) {
     // (Can't happen: unit tests check every line fits in LINE_MAX.)
     if line.ok() {
         trace_out::send(line.as_bytes());
+    }
+}
+
+/// Pump / motor on PB3, PWM from TIM2 channel 2. set_high / set_low / toggle /
+/// is_set_high work like a plain output (full power / off), so SYS CHECK, MANUAL
+/// and pot learning use it unchanged; watering also sets a PWM duty.
+struct Pump {
+    ch: hal::timer::PwmChannel<pac::TIM2, 1>,
+    pct: u8, // duty, % (0 = off)
+}
+
+impl Pump {
+    fn set_pct(&mut self, pct: u8) {
+        let pct = pct.min(100);
+        // max duty = ARR + 1, so 100 % keeps the output high the whole period
+        let duty = self.ch.get_max_duty() as u32 * pct as u32 / 100;
+        self.ch.set_duty(duty as u16);
+        self.pct = pct;
+    }
+    fn set_high(&mut self) {
+        self.set_pct(100);
+    }
+    fn set_low(&mut self) {
+        self.set_pct(0);
+    }
+    fn toggle(&mut self) {
+        if self.pct > 0 { self.set_low() } else { self.set_high() }
+    }
+    fn is_set_high(&self) -> bool {
+        self.pct > 0
     }
 }
 
@@ -482,8 +543,13 @@ fn main() -> ! {
             gpioa.pa10.into_push_pull_output_in_state(PinState::Low).erase(), // 5: R2 P3
         ];
 
-        // Motor / pump: off at startup
-        let mut pump = gpiob.pb3.into_push_pull_output_in_state(PinState::Low);
+        // Motor / pump: PWM on TIM2 CH2 (PB3), off at startup
+        let (_pump_timer, (_, pump_ch, ..)) = dp.TIM2.pwm_hz(P_PUMP_PWM_HZ.Hz(), &mut rcc);
+        // (PB3 starts in debug mode: make it a low output first, then hand it to the timer)
+        let pump_pin = gpiob.pb3.into_push_pull_output_in_state(PinState::Low);
+        let mut pump = Pump { ch: pump_ch.with(pump_pin), pct: 0 };
+        pump.set_low();
+        pump.ch.enable();
 
         // Grow lights: off at startup, switched by the 1000 ms task. Index = light number (see LIGHT_OF).
         let mut lights = [
@@ -562,6 +628,13 @@ fn main() -> ! {
         let mut water = Water::Standby; // what the pump is doing
         let mut run = Run::new(); // each pod's progress through the watering run (PID, doses, soaking)
         let mut soak_sample_s: u32 = 0; // next moisture reading while any pod soaks
+        let mut drive = Drive::Full; // pump drive while the valve is open (kick, PWM, full)
+        let mut steady = SteadyFlow::new(0); // watches full-power flow, to learn the full flow
+        let mut full_flow_dirty = false; // full flow raised during this dose: save when it ends
+
+        // RELEARN full flow check
+        let mut flow_check: Option<FlowCheck> = None;
+        let mut flow_result: Option<Option<f32>> = None; // for the result screen (None = not run)
         let mut last_dose_ml: f32 = 0.0; // last PID output, for the trace
         let mut water_run_due = false;
         let mut next_water_s: u32 = 0; // fallback schedule while the clock isn't set
@@ -571,7 +644,6 @@ fn main() -> ! {
 
         // Faults (catalog and severities in plant_logic/src/faults.rs)
         let mut faults = Faults::new();
-        let mut last_overrun_s: Option<u32> = None;
 
         // MANUAL: when the pump was switched on by hand (for its timeout)
         let mut manual_pump_s: u32 = 0;
@@ -613,9 +685,9 @@ fn main() -> ! {
             let tod = (seconds % SECONDS_PER_DAY + clock_offset) % SECONDS_PER_DAY; // time of day, s
             let learning = learn.as_ref().map_or(false, |l| !l.done());
             // Something that owns the pump / valves / lights right now (no automatic watering)
-            let auto_paused = learning || matches!(mode, Mode::SysCheck { .. } | Mode::Manual { .. });
+            let auto_paused = learning || matches!(mode, Mode::SysCheck { .. } | Mode::Manual { .. } | Mode::FlowCheck { .. });
             // Free to start something that uses the pump
-            let pump_free = water == Water::Standby && !learning;
+            let pump_free = water == Water::Standby && !learning && flow_check.is_none();
 
         // -----------------------------------------------------------------------------
         // 10ms tasks
@@ -675,6 +747,16 @@ fn main() -> ! {
                         led_hmi.set_low();
                         Mode::Browse
                     }
+                    Mode::FlowCheck { .. } => {
+                        // Abort: pump and valves off, nothing saved
+                        flow_check = None;
+                        flow_result = Some(None);
+                        pump.set_low();
+                        for v in valves.iter_mut() {
+                            v.set_low();
+                        }
+                        Mode::RelearnResult
+                    }
                     Mode::Learning => {
                         if let Some(l) = learn.as_mut() {
                             l.abort();
@@ -714,6 +796,7 @@ fn main() -> ! {
                         Mode::Relearn { reads: moisture_reads, start_n: n }
                     }
                     Mode::Relearn { reads, start_n } => Mode::Relearn { reads, start_n }, // still learning
+                    Mode::FlowCheck { pods } => Mode::FlowCheck { pods }, // still checking (hold = abort)
                     Mode::RelearnResult => Mode::LearnPick { idx: sel_idx },
                     Mode::LearnPick { idx } => {
                         if !pump_free {
@@ -873,6 +956,21 @@ fn main() -> ! {
                     // A pod that is gone now was removed on purpose: no NO SENSOR fault
                     seen = detected;
                     mode = Mode::RelearnResult;
+                    flow_result = None;
+
+                    // Full flow check: more than 3 sensors plugged in, two of those
+                    // pods' valves open together (preferred order: FLOW_CHECK_ORDER)
+                    let plugged = detected.iter().filter(|&&d| d).count();
+                    let mut pick = flow_check_slots(|i| {
+                        let (r, p) = row_plant(i);
+                        SENSOR_OF[r][p].map_or(false, |s| detected[s]) && valve_of(i).is_some()
+                    });
+                    if plugged >= P_FULL_FLOW_MIN_SENSORS as usize && pump_free {
+                        if let (Some(a), Some(b)) = (pick.next(), pick.next()) {
+                            flow_check = Some(FlowCheck::start(n.wrapping_mul(TICK_MS)));
+                            mode = Mode::FlowCheck { pods: [a, b] };
+                        }
+                    }
                     redraw = true;
                 }
             }
@@ -1183,12 +1281,10 @@ fn main() -> ! {
                 if drawing {
                     match mode {
                         Mode::Browse => {
-                            // Takes turns every 2 s: header, this plant's grow light,
-                            // and the worst active fault (not info-only ones)
-                            let fault = faults.top().filter(|(k, _)| k.severity() < SEV_INFO);
-                            match (main_top(seconds, fault.is_some()), fault) {
-                                (MainTop::Fault, Some((k, pod))) => show!(lcd, delay, 0, fault_text(k, pod).as_str()),
-                                (MainTop::Light, _) => {
+                            // Takes turns every 2 s: header and this plant's grow light
+                            // (faults are on the FAULTS screen and the case LED only)
+                            match main_top(seconds) {
+                                MainTop::Light => {
                                     let (r, p) = row_plant(sel_idx);
                                     let (now, start) = light_clock(clock_set.then_some(tod), seconds, settings.water_time);
                                     let light = light_state(
@@ -1199,7 +1295,7 @@ fn main() -> ! {
                                     );
                                     show!(lcd, delay, 0, light_text(light).as_str());
                                 }
-                                _ => show!(lcd, delay, 0, MAIN_HEADER),
+                                MainTop::Header => show!(lcd, delay, 0, MAIN_HEADER),
                             }
                         }
                         Mode::Menu(_) => {
@@ -1215,6 +1311,7 @@ fn main() -> ! {
                             show!(lcd, delay, 0, profile_title(r, p).as_str());
                         }
                         Mode::Relearn { .. } => show!(lcd, delay, 0, "RELEARN..."),
+                        Mode::FlowCheck { .. } => show!(lcd, delay, 0, "FULL FLOW CHECK"),
                         Mode::RelearnResult => {
                             let found = (0..PLANT_SLOTS)
                                 .filter(|&i| {
@@ -1222,8 +1319,7 @@ fn main() -> ! {
                                     plant_pod_installed(r, p, &hygro_ok)
                                 })
                                 .count();
-                            let joy = if joy_learn_ok { "OK" } else { "ERR" };
-                            let _ = lcd.write_line(0, format_args!("PODS:{} JOY:{}", found, joy), &mut delay);
+                            show!(lcd, delay, 0, relearn_title(found, joy_learn_ok, flow_result).as_str());
                         }
                         Mode::LearnPick { .. } => show!(lcd, delay, 0, LEARN_PICK_TITLE),
                         Mode::Learning => {
@@ -1337,6 +1433,15 @@ fn main() -> ! {
                         });
                     }
                     Mode::Relearn { .. } => show!(lcd, delay, 1, "HANDS OFF STICK"),
+                    Mode::FlowCheck { pods: [a, b] } => {
+                        // the two pods being watered, and the flow right now
+                        let ((r1, p1), (r2, p2)) = (row_plant(a), row_plant(b));
+                        let _ = lcd.write_line(
+                            1,
+                            format_args!("R{}P{}+R{}P{} {:.2}L", r1 + 1, p1 + 1, r2 + 1, p2 + 1, flow_lpm),
+                            &mut delay,
+                        );
+                    }
                     Mode::RelearnResult => {
                         // 1 = pod installed, - = not, per plant, rows split by '|';
                         // click (or right) goes on to pot learning
@@ -1455,7 +1560,11 @@ fn main() -> ! {
                         if water_run_due && moisture_reads > 0 && !auto_paused {
                             water_run_due = false;
                             run.start(&hygro_ok);
-                            run.next(0)
+                            if settings.full_flow_lpm().is_none() {
+                                run.first_for_flow_learning() // learn the full flow on a preferred pod
+                            } else {
+                                run.next(0)
+                            }
                         } else {
                             Water::Standby
                         }
@@ -1508,6 +1617,10 @@ fn main() -> ! {
                             if let Some(v) = valve_of(idx) {
                                 valves[v].set_high(); // FLOW ACTIVE: valve opens
                             }
+                            // KICK: full power for P_PUMP_KICK_MS, then PWM
+                            drive = Drive::start(n.wrapping_mul(TICK_MS));
+                            steady = SteadyFlow::new(FLOW_PULSES.load(Ordering::SeqCst));
+                            pump.set_pct(drive.duty_pct());
                             Water::Active {
                                 idx,
                                 sub: ActiveSub::FlowActive,
@@ -1523,6 +1636,28 @@ fn main() -> ! {
 
                     // ---------- ACTIVE / FLOW ACTIVE: deliver the dose ----------
                     Water::Active { idx, sub: ActiveSub::FlowActive, start_s, start_pulses, goal, .. } => {
+                        // Pump drive: kick, then PWM while the flow holds up, else full power
+                        let mark = flow_mark();
+                        drive = drive.step(n.wrapping_mul(TICK_MS), mark, sysclk_hz, settings.full_flow_lpm());
+                        pump.set_pct(drive.duty_pct());
+                        // PEAK HIGH: PWM stuck at 100 % (not cycling), the saved full flow is too high
+                        if let Some(stuck) = drive.pwm_stuck() {
+                            faults.set(FaultKind::PeakHigh, Some(idx), stuck);
+                        }
+
+                        // Full flow: a steady full-power stretch that flows more raises it
+                        // (in memory now, so PWM can start; saved when the dose ends)
+                        if pump.pct == 100 {
+                            if let Some(lpm) = steady.step(mark, DWT::cycle_count(), sysclk_hz) {
+                                if let Some(ml_min) = full_flow_raise(settings.full_flow, lpm) {
+                                    settings.full_flow = ml_min;
+                                    full_flow_dirty = true;
+                                }
+                            }
+                        } else {
+                            steady = SteadyFlow::new(mark.pulses);
+                        }
+
                         let delivered = FLOW_PULSES.load(Ordering::Relaxed).wrapping_sub(start_pulses);
                         let run_s = seconds - start_s;
                         let no_flow = run_s >= P_FLOW_CHECK_S && flow_lpm < FLOW_SHOW_MIN_LPM;
@@ -1556,6 +1691,11 @@ fn main() -> ! {
                             if let Some(v) = valve_of(idx) {
                                 valves[v].set_low(); // make sure (e.g. ended during PRE-CONTROL)
                             }
+                            if full_flow_dirty {
+                                full_flow_dirty = false;
+                                save_failed = !save_all(&mut store, &settings);
+                                skip_overrun = true;
+                            }
                             match end {
                                 RunEnd::Done => {
                                     faults.set(FaultKind::NoFlow, Some(idx), false); // water moved
@@ -1579,6 +1719,41 @@ fn main() -> ! {
                         }
                     }
                 };
+
+                // -------------------------------------------------
+                // RELEARN full flow check (one step per 100 ms, see plant_logic/src/pump.rs)
+                // -------------------------------------------------
+                if let (Mode::FlowCheck { pods }, Some(fc)) = (mode, flow_check) {
+                    let fc = fc.step(n.wrapping_mul(TICK_MS), flow_mark(), DWT::cycle_count(), sysclk_hz);
+                    let (pump_on, valves_open) = fc.outputs();
+                    if pump_on {
+                        pump.set_high();
+                    } else {
+                        pump.set_low();
+                    }
+                    for i in pods {
+                        if let Some(v) = valve_of(i) {
+                            if valves_open {
+                                valves[v].set_high();
+                            } else {
+                                valves[v].set_low();
+                            }
+                        }
+                    }
+                    flow_check = Some(fc);
+                    if let FlowCheck::Done(result) = fc {
+                        // RELEARN overwrites the saved full flow (can also bring it down)
+                        if let Some(lpm) = result {
+                            settings.full_flow = lpm_to_ml_min(lpm);
+                            save_failed = !save_all(&mut store, &settings);
+                            skip_overrun = true;
+                        }
+                        flow_check = None;
+                        flow_result = Some(result);
+                        mode = Mode::RelearnResult;
+                    }
+                    redraw = true;
+                }
 
                 // -------------------------------------------------
                 // Pot learning (one step per 100 ms, see plant_logic/src/learn.rs)
@@ -1714,11 +1889,6 @@ fn main() -> ! {
                 faults.set(FaultKind::LowWater, None, low_water);
                 faults.set(FaultKind::SaveFail, None, save_failed);
                 faults.set(FaultKind::NoClock, None, !clock_set);
-                faults.set(
-                    FaultKind::Overrun,
-                    None,
-                    last_overrun_s.map_or(false, |t| seconds - t < OVERRUN_FAULT_S),
-                );
                 for idx in 0..PLANT_SLOTS {
                     let (r, p) = row_plant(idx);
                     if let (true, Some(s)) = (plant_exists(idx), SENSOR_OF[r][p]) {
@@ -1803,6 +1973,7 @@ fn main() -> ! {
                     goal_pulses,
                     delivered_pulses,
                     pump: pump.is_set_high(),
+                    pump_pct: pump.pct,
                     valve: core::array::from_fn(|i| valves[i].is_set_high()),
                     led: led_hmi.is_set_high(),
                     low_water,
@@ -1838,12 +2009,13 @@ fn main() -> ! {
                     pot: core::array::from_fn(|i| settings.plant(i).pot_ml_per_pct()),
                     water_time_min: settings.water_time.0 as u16 * 60 + settings.water_time.1 as u16,
                     water_run_due,
+                    full_flow: settings.full_flow,
                 }
                 .frame(uptime_ms, &mut trace_line);
                 send_trace(&trace_line);
             }
 
-            // Overrun check: this cycle ran past its 10 ms slot
+            // Overrun check: this cycle ran past its 10 ms slot (counted for the trace only, no fault)
             if skip_overrun {
                 // After a flash save, restart the schedule from now instead of
                 // racing through the ticks a sector erase may have skipped
@@ -1851,7 +2023,6 @@ fn main() -> ! {
                 skip_overrun = false;
             } else if (DWT::cycle_count().wrapping_sub(next) as i32) >= 0 {
                 overruns += 1;
-                last_overrun_s = Some(seconds);
             }
 
         }
