@@ -1,40 +1,50 @@
 //! All saved settings, and how they turn into the payload bytes of a settings
 //! record (record.rs) and back.
 //!
-//! Version 5 payload (54 bytes, 0xFF = not set):
-//!   0..8    water target % per plant slot (up to 8 slots)
-//!   8..16   light hours per day per plant slot (0 = OFF)
-//!   16..24  learned pot size per plant slot, mL per % (0xFF / 0 = not learned)
-//!   24..26  daily watering time: hour, minute
-//!   26..38  calibration LOW (dry) per sensor, u16 little-endian (up to 6 sensors)
-//!   38..50  calibration HI (wet) per sensor, u16 little-endian
-//!   50..54  joystick center X, Y, u16 little-endian
+//! Version 6 payload (54 bytes, 0xFF = not set):
+//!   0..6    water target % per plant slot (6 slots)
+//!   6..12   light hours per day per plant slot (0 = OFF)
+//!   12..18  learned pot size per plant slot, mL per % (0xFF / 0 = not learned)
+//!   18..20  daily watering time: hour, minute
+//!   20..32  calibration LOW (dry) per sensor, u16 little-endian (6 sensors)
+//!   32..44  calibration HI (wet) per sensor, u16 little-endian
+//!   44..48  joystick center X, Y, u16 little-endian
+//!   48..50  full flow, mL/min, u16 little-endian (0 / 0xFFFF = not learned)
+//!   50..54  spare
 //!
+//! Version 5 was the same without the full flow, with 8 plant slots per block.
 //! Older payloads (versions 2..4) were 16 plant cells followed by "extra" bytes
 //! (water time, calibration for 8 sensors, joystick); `Settings::from_payload`
-//! converts them, so an update keeps everything the user had set.
+//! converts them all, so an update keeps everything the user had set.
 
 use crate::joystick::{joy_center_ok, JOY_IDEAL_CENTER};
 use crate::layout::{row_plant, MAX_PLANTS, PLANT_SLOTS, ROWS, SENSORS};
 use crate::params::*;
 use crate::plant::{PlantCfg, LIGHT_MAX_H, POT_UNLEARNED, WATER_MAX, WATER_STEP};
+use crate::pump::{full_flow_lpm, FULL_FLOW_UNSET};
 use crate::record::PAYLOAD;
 use crate::sensors::{Cal, CAL_UNSET};
 
 /// [row][plant]; only the first PLANTS_PER_ROW[row] entries are used
 pub type Plants = [[PlantCfg; MAX_PLANTS]; ROWS];
 
-// Version 5 offsets
-const WATER_AT: usize = 0;
-const LIGHT_AT: usize = 8;
-const POT_AT: usize = 16;
-const TIME_AT: usize = 24;
-const DRY_AT: usize = 26;
-const WET_AT: usize = 38;
-const JOY_AT: usize = 50;
-const _: () = assert!(PLANT_SLOTS <= 8, "settings record holds up to 8 plants");
+/// Where each setting sits in a version 5 / 6 payload
+struct Offsets {
+    water: usize,
+    light: usize,
+    pot: usize,
+    time: usize,
+    dry: usize,
+    wet: usize,
+    joy: usize,
+    flow: Option<usize>,
+}
+
+const V6: Offsets = Offsets { water: 0, light: 6, pot: 12, time: 18, dry: 20, wet: 32, joy: 44, flow: Some(48) };
+const V5: Offsets = Offsets { water: 0, light: 8, pot: 16, time: 24, dry: 26, wet: 38, joy: 50, flow: None };
+const _: () = assert!(PLANT_SLOTS <= 6, "settings record holds up to 6 plants");
 const _: () = assert!(SENSORS <= 6, "settings record holds calibration for up to 6 sensors");
-const _: () = assert!(JOY_AT + 4 == PAYLOAD, "settings payload layout doesn't add up");
+const _: () = assert!(48 + 2 <= PAYLOAD && V5.joy + 4 == PAYLOAD, "settings payload layout doesn't add up");
 
 // Versions 2..4: 16 plant cells, then the extra bytes
 const OLD_EXTRA_AT: usize = 16;
@@ -54,6 +64,7 @@ pub struct Settings {
     pub cal_dry: Cal,         // CALIBRATE menu values (CAL_UNSET = use params.dcm)
     pub cal_wet: Cal,
     pub joy_center: (u16, u16), // learned by RELEARN
+    pub full_flow: u16,         // mL/min at full pump power (FULL_FLOW_UNSET = not learned yet)
 }
 
 impl Settings {
@@ -63,7 +74,13 @@ impl Settings {
         cal_dry: [CAL_UNSET; SENSORS],
         cal_wet: [CAL_UNSET; SENSORS],
         joy_center: (JOY_IDEAL_CENTER, JOY_IDEAL_CENTER),
+        full_flow: FULL_FLOW_UNSET,
     };
+
+    /// Saved full flow, L/min
+    pub fn full_flow_lpm(&self) -> Option<f32> {
+        full_flow_lpm(self.full_flow)
+    }
 
     pub fn plant(&self, idx: usize) -> &PlantCfg {
         let (r, p) = row_plant(idx);
@@ -76,21 +93,25 @@ impl Settings {
     }
 
     pub fn to_payload(&self) -> [u8; PAYLOAD] {
+        let o = &V6;
         let mut b = [0xFF; PAYLOAD];
         for i in 0..PLANT_SLOTS {
             let cfg = self.plant(i);
-            b[WATER_AT + i] = cfg.water;
-            b[LIGHT_AT + i] = cfg.light_h;
-            b[POT_AT + i] = cfg.ml_per_pct;
+            b[o.water + i] = cfg.water;
+            b[o.light + i] = cfg.light_h;
+            b[o.pot + i] = cfg.ml_per_pct;
         }
-        b[TIME_AT] = self.water_time.0;
-        b[TIME_AT + 1] = self.water_time.1;
+        b[o.time] = self.water_time.0;
+        b[o.time + 1] = self.water_time.1;
         for i in 0..SENSORS {
-            put_u16(&mut b, DRY_AT + 2 * i, self.cal_dry[i]);
-            put_u16(&mut b, WET_AT + 2 * i, self.cal_wet[i]);
+            put_u16(&mut b, o.dry + 2 * i, self.cal_dry[i]);
+            put_u16(&mut b, o.wet + 2 * i, self.cal_wet[i]);
         }
-        put_u16(&mut b, JOY_AT, self.joy_center.0);
-        put_u16(&mut b, JOY_AT + 2, self.joy_center.1);
+        put_u16(&mut b, o.joy, self.joy_center.0);
+        put_u16(&mut b, o.joy + 2, self.joy_center.1);
+        if let Some(at) = o.flow {
+            put_u16(&mut b, at, self.full_flow);
+        }
         b
     }
 
@@ -98,24 +119,29 @@ impl Settings {
     pub fn from_payload(b: &[u8; PAYLOAD], version: u8) -> Settings {
         let mut s = Settings::DEFAULT;
         if version >= 5 {
+            let o = if version >= 6 { &V6 } else { &V5 };
             for i in 0..PLANT_SLOTS {
                 let cfg = s.plant_mut(i);
-                if b[WATER_AT + i] <= WATER_MAX && b[WATER_AT + i] % WATER_STEP == 0 {
-                    cfg.water = b[WATER_AT + i];
+                if b[o.water + i] <= WATER_MAX && b[o.water + i] % WATER_STEP == 0 {
+                    cfg.water = b[o.water + i];
                 }
-                if b[LIGHT_AT + i] <= LIGHT_MAX_H {
-                    cfg.light_h = b[LIGHT_AT + i];
+                if b[o.light + i] <= LIGHT_MAX_H {
+                    cfg.light_h = b[o.light + i];
                 }
-                if b[POT_AT + i] != 0xFF {
-                    cfg.ml_per_pct = b[POT_AT + i];
+                if b[o.pot + i] != 0xFF {
+                    cfg.ml_per_pct = b[o.pot + i];
                 }
             }
-            s.water_time = time_or_default(b[TIME_AT], b[TIME_AT + 1]);
+            s.water_time = time_or_default(b[o.time], b[o.time + 1]);
             for i in 0..SENSORS {
-                s.cal_dry[i] = get_u16(b, DRY_AT + 2 * i);
-                s.cal_wet[i] = get_u16(b, WET_AT + 2 * i);
+                s.cal_dry[i] = get_u16(b, o.dry + 2 * i);
+                s.cal_wet[i] = get_u16(b, o.wet + 2 * i);
             }
-            s.joy_center = joy_or_default(get_u16(b, JOY_AT), get_u16(b, JOY_AT + 2));
+            s.joy_center = joy_or_default(get_u16(b, o.joy), get_u16(b, o.joy + 2));
+            if let Some(at) = o.flow {
+                let flow = get_u16(b, at);
+                s.full_flow = if full_flow_lpm(flow).is_some() { flow } else { FULL_FLOW_UNSET };
+            }
         } else {
             for i in 0..PLANT_SLOTS {
                 if let Some((water, light_h)) = old_cell(b[i], version) {
@@ -183,6 +209,7 @@ fn old_cell(c: u8, version: u8) -> Option<(u8, u8)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::record::VERSION;
 
     fn varied() -> Settings {
         let mut s = Settings::DEFAULT;
@@ -199,13 +226,44 @@ mod tests {
             s.cal_wet[i] = 1200 + i as u16;
         }
         s.joy_center = (2000, 2100);
+        s.full_flow = 1834;
         s
     }
 
     #[test]
     fn settings_survive_a_save() {
         let s = varied();
-        assert_eq!(Settings::from_payload(&s.to_payload(), 5), s);
+        assert_eq!(Settings::from_payload(&s.to_payload(), VERSION), s);
+    }
+
+    #[test]
+    fn version_5_settings_convert() {
+        // A version 5 payload written by the previous firmware
+        let s = varied();
+        let mut b = [0xFF; PAYLOAD];
+        for i in 0..PLANT_SLOTS {
+            b[V5.water + i] = s.plant(i).water;
+            b[V5.light + i] = s.plant(i).light_h;
+            b[V5.pot + i] = s.plant(i).ml_per_pct;
+        }
+        b[V5.time] = 7;
+        b[V5.time + 1] = 30;
+        for i in 0..SENSORS {
+            put_u16(&mut b, V5.dry + 2 * i, s.cal_dry[i]);
+            put_u16(&mut b, V5.wet + 2 * i, s.cal_wet[i]);
+        }
+        put_u16(&mut b, V5.joy, 2000);
+        put_u16(&mut b, V5.joy + 2, 2100);
+        // everything carries over; the full flow wasn't saved then
+        assert_eq!(Settings::from_payload(&b, 5), Settings { full_flow: FULL_FLOW_UNSET, ..s });
+    }
+
+    #[test]
+    fn full_flow_not_learned_survives_a_save() {
+        let s = Settings::DEFAULT;
+        assert_eq!(s.full_flow_lpm(), None);
+        let back = Settings::from_payload(&s.to_payload(), VERSION);
+        assert_eq!(back.full_flow_lpm(), None);
     }
 
     #[test]
@@ -214,14 +272,14 @@ mod tests {
             for light_h in 0..=LIGHT_MAX_H {
                 let mut s = Settings::DEFAULT;
                 *s.plant_mut(PLANT_SLOTS - 1) = PlantCfg { water, light_h, ml_per_pct: 12 };
-                assert_eq!(Settings::from_payload(&s.to_payload(), 5), s, "water {water} light {light_h}");
+                assert_eq!(Settings::from_payload(&s.to_payload(), VERSION), s, "water {water} light {light_h}");
             }
         }
     }
 
     #[test]
     fn nothing_saved_gives_the_defaults() {
-        for version in [2, 3, 4, 5] {
+        for version in [2, 3, 4, 5, 6] {
             assert_eq!(Settings::from_payload(&[0xFF; PAYLOAD], version), Settings::DEFAULT, "v{version}");
         }
     }
@@ -267,10 +325,10 @@ mod tests {
     #[test]
     fn bad_values_keep_the_defaults() {
         let mut b = Settings::DEFAULT.to_payload();
-        b[WATER_AT] = 95; // not a 10 % step
-        b[LIGHT_AT] = 25; // more than a day
-        b[TIME_AT] = 24; // no such hour
-        b[JOY_AT..JOY_AT + 2].copy_from_slice(&60_000u16.to_le_bytes()); // not a joystick reading
-        assert_eq!(Settings::from_payload(&b, 5), Settings::DEFAULT);
+        b[V6.water] = 95; // not a 10 % step
+        b[V6.light] = 25; // more than a day
+        b[V6.time] = 24; // no such hour
+        b[V6.joy..V6.joy + 2].copy_from_slice(&60_000u16.to_le_bytes()); // not a joystick reading
+        assert_eq!(Settings::from_payload(&b, VERSION), Settings::DEFAULT);
     }
 }

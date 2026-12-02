@@ -3,7 +3,7 @@
 //!
 //! You shouldn't need to edit this file to add signals: see `signals.rs`.
 //!
-//! # Wire format (USART2 -> ST-LINK USB serial, 230400 baud, 8N1)
+//! # Wire format (USART2 TX on PA2 -> USB-serial adapter, 230400 baud, 8N1)
 //! ```text
 //! #F,10,t_ms[ms],joy_x[raw],joy_y[raw],...     header: tag, period ms, columns
 //! F,123450,2051,2047,...                        data:   tag, time, values

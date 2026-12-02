@@ -2,12 +2,13 @@
 //! firmware/src/settings.rs). What the payload bytes mean is in packing.rs.
 
 const MAGIC: [u8; 4] = *b"PLNT";
+// Version 6: 6 plant slots instead of 8 (only 6 can have a sensor), adds the full flow.
 // Version 5: new payload layout (light in hours, learned pot size), see packing.rs.
 // Version 4: plant cells store the water target as a %.
 // Version 3: adds the joystick center (4 more bytes).
 // Versions 2..4 are still read (missing bytes = 0xFF = not set) and the version
 // is returned so packing.rs can convert them. Version 1 (32 bytes) is ignored.
-pub const VERSION: u8 = 5;
+pub const VERSION: u8 = 6;
 
 pub const RECORD_SIZE: usize = 64;
 

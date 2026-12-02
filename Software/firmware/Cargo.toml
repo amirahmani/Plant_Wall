@@ -14,4 +14,4 @@ cortex-m = "0.7"
 cortex-m-rt = "0.7"
 embedded-hal = "1.0"
 panic-halt = "0.2"
-stm32f4xx-hal = { version = "0.23.0", features = ["stm32f446"] }
+stm32f4xx-hal = { version = "0.23.0", features = ["stm32f411"] }

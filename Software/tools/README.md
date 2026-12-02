@@ -1,13 +1,23 @@
 # Signal trace: logging everything while the wall runs
 
-The firmware sends every signal, with a time stamp, out of the Nucleo's USB
-cable (the ST-LINK serial port). These scripts record it on the PC and plot it.
-No extra wiring: the same USB cable you flash with.
+The firmware sends every signal, with a time stamp, out of the serial pin PA2
+(USART2 TX). These scripts record it on the PC and plot it.
+
+The Black Pill has no USB serial port of its own, so this needs a 3.3V
+USB-serial adapter (CP2102, CH340, FTDI, about $3):
+
+| Adapter | Black Pill |
+|---------|------------|
+| RX      | A2         |
+| GND     | GND        |
+
+Leave the adapter's TX and power pins unconnected. On Linux it shows up as
+`/dev/ttyUSB0`.
 
 | Rate   | File           | What                                                        |
 |--------|----------------|-------------------------------------------------------------|
 | 10 ms  | `F_10ms.csv`   | joystick X/Y + direction, button, level switch, flow pulses |
-| 100 ms | `C_100ms.csv`  | HMI mode, watering state, PID dose + integral, pump, valves, LED, moisture raw + %, sensor detected/usable, faults, overruns |
+| 100 ms | `C_100ms.csv`  | HMI mode, watering state, PID dose + integral, pump + PWM duty, valves, LED, moisture raw + %, sensor detected/usable, faults, overruns |
 | 1 s    | `S_1000ms.csv` | uptime, time of day, flow rate, total water, lights, user water/light settings |
 
 The full list, with units and the meaning of every `enum` code, is in
@@ -17,12 +27,12 @@ The full list, with units and the meaning of every `enum` code, is in
 
 ```bash
 sudo apt install python3-serial python3-matplotlib
-sudo usermod -aG dialout $USER     # allows opening /dev/ttyACM0; log out and back in after
+sudo usermod -aG dialout $USER     # allows opening /dev/ttyUSB0; log out and back in after
 ```
 
 ## Record
 
-Flash the firmware (`cargo run --release`), then, with the board still plugged in:
+Flash the firmware (`cargo run --release`), plug in the USB-serial adapter, then:
 
 ```bash
 cd Software
@@ -79,7 +89,7 @@ python3 tools/trace_record.py --replay logs/<session>/raw.log
 ## Wire format
 
 Plain text at 230400 baud, so you can also watch it in any serial terminal
-(`screen /dev/ttyACM0 230400`):
+(`screen /dev/ttyUSB0 230400`):
 
 ```
 #F,10,t_ms[ms],joy_x[raw],joy_y[raw],joy_dir[enum],button[bool],low_water_raw[bool],flow_pulses[pulses]

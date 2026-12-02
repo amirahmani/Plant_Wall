@@ -170,15 +170,87 @@ FESTWERT P_DEADBAND_PCT
 END
 
 FESTWERT P_MAX_CYCLES
-   LANGNAME "Max doses per pod per run"
+   LANGNAME "Max doses per pod per run (then NOT WET)"
    EINHEIT_W "-"
-   WERT 5
+   WERT 15
 END
 
 FESTWERT P_PRECONTROL_MS
-   LANGNAME "Pump run time before the valve opens"
+   LANGNAME "Pump run time (full power) before the valve opens"
+   EINHEIT_W "ms"
+   WERT 1000
+END
+
+FESTWERT P_PUMP_KICK_MS
+   LANGNAME "Full power after the valve opens; the flow here is the full flow"
    EINHEIT_W "ms"
    WERT 500
+END
+
+FESTWERT P_PUMP_TARGET_FLOW_PCT
+   LANGNAME "PWM regulates the flow to this share of the saved full flow"
+   EINHEIT_W "%"
+   WERT 60
+END
+
+FESTWERT P_PUMP_PWM_START_PCT
+   LANGNAME "PWM duty when PWM starts (after the kick)"
+   EINHEIT_W "%"
+   WERT 60
+END
+
+FESTWERT P_PUMP_PWM_MIN_PCT
+   LANGNAME "Lowest PWM duty (so the pump never stalls)"
+   EINHEIT_W "%"
+   WERT 20
+END
+
+FESTWERT P_PUMP_PWM_GAIN
+   LANGNAME "Duty change per check: % duty per % flow error"
+   EINHEIT_W "-"
+   WERT 0.5
+END
+
+FESTWERT P_PUMP_PWM_STUCK_MS
+   LANGNAME "PEAK HIGH fault: PWM duty stuck at 100 % (not cycling) this long"
+   EINHEIT_W "ms"
+   WERT 3000
+END
+
+FESTWERT P_PUMP_PWM_CHECK_MS
+   LANGNAME "How often the PWM duty is adjusted"
+   EINHEIT_W "ms"
+   WERT 500
+END
+
+FESTWERT P_FULL_FLOW_STEADY_MS
+   LANGNAME "Full flow: full power flow must be steady this long to be saved"
+   EINHEIT_W "ms"
+   WERT 500
+END
+
+FESTWERT P_FULL_FLOW_BAND_PCT
+   LANGNAME "Full flow: steady = fastest within this of the slowest"
+   EINHEIT_W "%"
+   WERT 20
+END
+
+FESTWERT P_FULL_FLOW_CHECK_S
+   LANGNAME "RELEARN flow check: longest wait for a steady flow"
+   EINHEIT_W "s"
+   WERT 10
+END
+
+FESTWERT P_FULL_FLOW_MIN_SENSORS
+   LANGNAME "RELEARN flow check runs with at least this many sensors plugged in"
+   EINHEIT_W "-"
+   WERT 4
+END
+
+FESTWERT P_PUMP_PWM_HZ
+   LANGNAME "Pump PWM frequency (1 kHz for the slow 1N4007 flyback diode; 20 kHz with a fast one)"
+   EINHEIT_W "Hz"
+   WERT 1000
 END
 
 FESTWERT P_SLOWDOWN_MS
@@ -188,25 +260,31 @@ FESTWERT P_SLOWDOWN_MS
 END
 
 FESTWERT P_HOLD_SAMPLE_S
-   LANGNAME "Moisture reading interval during hold"
+   LANGNAME "Moisture reading interval while any pod soaks (other pods are watered meanwhile)"
    EINHEIT_W "s"
    WERT 10
 END
 
 FESTWERT P_HOLD_STEADY_PCT
-   LANGNAME "Max change between readings to count as steady"
+   LANGNAME "Max change between readings to count as steady (watering)"
+   EINHEIT_W "%"
+   WERT 5
+END
+
+FESTWERT P_LEARN_STEADY_PCT
+   LANGNAME "Max change between readings to count as steady (pot learning)"
    EINHEIT_W "%"
    WERT 1
 END
 
 FESTWERT P_HOLD_STEADY_COUNT
-   LANGNAME "Steady readings in a row to end hold"
+   LANGNAME "Steady readings in a row to end a soak"
    EINHEIT_W "-"
    WERT 3
 END
 
 FESTWERT P_HOLD_MAX_S
-   LANGNAME "Longest hold before evaluating anyway"
+   LANGNAME "Longest soak before evaluating anyway"
    EINHEIT_W "s"
    WERT 300
 END
@@ -275,12 +353,6 @@ FESTWERT P_LIGHT_DEFAULT_H
    LANGNAME "Grow light hours per day for a plant that was never set in PROFILE"
    EINHEIT_W "h"
    WERT 12
-END
-
-FESTWERT P_LIGHT_START_H
-   LANGNAME "Hour the grow lights turn on each day"
-   EINHEIT_W "h"
-   WERT 6
 END
 
 * ---------------------------------------------------------------

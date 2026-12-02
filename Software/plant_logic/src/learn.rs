@@ -9,7 +9,8 @@
 //!   DOSE       valve open until P_LEARN_DOSE_ML went through the flow meter
 //!              (or P_PUMP_MAX_S; no flow after P_FLOW_CHECK_S -> fail NO FLOW)
 //!   SLOWDOWN   valve closed, pump off P_SLOWDOWN_MS later
-//!   SOAK       read every P_HOLD_SAMPLE_S until steady (same rule as watering HOLD)
+//!   SOAK       read every P_HOLD_SAMPLE_S until steady (changes <= P_LEARN_STEADY_PCT
+//!              for P_HOLD_STEADY_COUNT readings in a row, or P_HOLD_MAX_S)
 //!              risen >= P_LEARN_MIN_RISE_PCT -> done: mL given / % risen
 //!              else another dose, up to P_LEARN_MAX_DOSES -> fail NO RISE
 //! ```
@@ -204,7 +205,7 @@ impl Learn {
             Phase::Soak { since, mut last, mut steady, mut next_read } => {
                 if fresh {
                     steady = match last {
-                        Some(prev) if self.now_pct.abs_diff(prev) <= P_HOLD_STEADY_PCT => steady + 1,
+                        Some(prev) if self.now_pct.abs_diff(prev) <= P_LEARN_STEADY_PCT => steady + 1,
                         _ => 0,
                     };
                     last = Some(self.now_pct);
