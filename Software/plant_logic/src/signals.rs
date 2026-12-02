@@ -38,7 +38,8 @@ signal_group! {
     /// `mode`:        0 main screen, (1 unused), 2 menu, 3 relearn, 4 relearn result,
     ///                5 sys check, 6 sys result, 7 calibrate, 8 set time, 9 profile,
     ///                10 time menu, 11 faults, 12 manual, 13 learn pick, 14 learning,
-    ///                15 learn result, 16 RELEARN full flow check
+    ///                15 learn result, 16 RELEARN full flow check,
+    ///                17 plant info
     /// `water_state`: 0 standby, 1 evaluate, 2 pre-control, 3 flow active, 4 slowdown,
     ///                5 wait (pump idle, every pod left in the run is soaking)
     /// `fault_top`:   most severe active fault, 0 none, else position in FAULT_KINDS + 1:

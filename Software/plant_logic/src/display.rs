@@ -5,11 +5,11 @@
 use core::fmt::Write;
 
 use crate::control::PodState;
-use crate::faults::{FaultKind, FaultLine};
-use crate::layout::{cal_entry, row_plant, MAX_PLANTS, PLANTS_PER_ROW, ROWS, SENSORS};
+use crate::faults::{FaultKind, FaultLine, Faults};
+use crate::layout::{cal_entry, row_plant, LIGHT_OF, MAX_PLANTS, PLANTS_PER_ROW, ROWS, SENSOR_OF, SENSORS, VALVE_OF};
 use crate::learn::{Learn, LearnError, Phase};
 use crate::manual::{manual_label, ManualItem};
-use crate::plant::{Light, PlantCfg};
+use crate::plant::{Light, PlantCfg, POT_UNLEARNED};
 use crate::sensors::{ADC_MAX, ADC_VREF};
 
 pub const LCD_COLS: usize = 16;
@@ -231,7 +231,116 @@ pub fn fault_line_text(line: FaultLine) -> Text {
             let _ = write!(t, "INACTIVE: {}", n);
             t
         }
+        FaultLine::Clear => {
+            let mut t = Text::new();
+            let _ = t.write_str(FAULTS_CLEAR);
+            t
+        }
     }
+}
+
+/// Last line of the FAULTS list: click while it shows clears every fault
+pub const FAULTS_CLEAR: &str = "> CLEAR FAULTS";
+
+// ---------------------------------------------------------------------------
+// PLANT INFO (click on the main screen): line 1 stays, up/down scrolls line 2
+//   "R1 P2  SOAKING"     plant and its state, spelled out
+//   "NOW 42%  TGT 50%"   moisture now, target
+//   "FAULTS: 2"          per-pod faults on this plant, then one line each:
+//   "3 NOT WET"
+//   "LT ON  5h03 LEFT"   grow light now
+//   "LIGHT 12H A DAY"    light hours
+//   "RUN DOSES  3/15"    doses in the last / current watering run
+//   "POT  20mL/% DEF"    pot size, DEF = default, LRN = learned
+//   "IO HYG1 VLV1 LT1"   which sensor, valve and light output it is wired to
+// ---------------------------------------------------------------------------
+pub fn info_title(row: usize, plant: usize, state: PodState) -> Text {
+    let mut t = Text::new();
+    let _ = write!(t, "R{} P{}  {}", row + 1, plant + 1, state.long_text());
+    t
+}
+
+/// What the PLANT INFO screen shows about one plant slot
+pub struct PodInfo<'a> {
+    pub idx: usize,
+    pub act: Option<u8>, // moisture now, None = no pod
+    pub cfg: PlantCfg,
+    pub light: Light,
+    pub doses: u8,       // doses given in the last / current run
+    pub max_doses: u8,
+    pub faults: &'a Faults,
+}
+
+pub fn info_count(info: &PodInfo) -> usize {
+    INFO_FIXED + info.faults.pod_fault_count(info.idx)
+}
+const INFO_FIXED: usize = 7; // lines besides the fault names
+
+/// Line `i` of PLANT INFO (None past the end)
+pub fn info_line(info: &PodInfo, i: usize) -> Option<Text> {
+    let n_faults = info.faults.pod_fault_count(info.idx);
+    let (r, p) = row_plant(info.idx);
+    let mut t = Text::new();
+    match i {
+        0 => {
+            let _ = t.write_str("NOW ");
+            match info.act {
+                Some(pct) => pct3(&mut t, pct),
+                None => {
+                    let _ = t.write_str("--");
+                }
+            }
+            t.pad_to(9);
+            let _ = t.write_str("TGT ");
+            if info.cfg.water == 0 {
+                let _ = t.write_str("OFF");
+            } else {
+                pct3(&mut t, info.cfg.water);
+            }
+        }
+        1 if n_faults == 0 => {
+            let _ = t.write_str("FAULTS: NONE");
+        }
+        1 => {
+            let _ = write!(t, "FAULTS: {}", n_faults);
+        }
+        i if i >= 2 && i < 2 + n_faults => {
+            let kind = info.faults.pod_faults(info.idx).nth(i - 2)?;
+            return Some(fault_text(kind, None));
+        }
+        i => match i - n_faults {
+            2 => return Some(light_text(info.light)),
+            3 => {
+                let _ = match info.cfg.light_h {
+                    0 => t.write_str("LIGHT OFF"),
+                    h => write!(t, "LIGHT {}H A DAY", h),
+                };
+            }
+            4 => {
+                let _ = write!(t, "RUN DOSES {:>2}/{}", info.doses, info.max_doses);
+            }
+            5 => {
+                let learned = info.cfg.ml_per_pct != POT_UNLEARNED;
+                let _ = write!(
+                    t,
+                    "POT {:>3}mL/% {}",
+                    info.cfg.pot_ml_per_pct(),
+                    if learned { "LRN" } else { "DEF" }
+                );
+            }
+            6 => {
+                let _ = t.write_str("IO");
+                for (name, of) in [("HYG", &SENSOR_OF), ("VLV", &VALVE_OF), ("LT", &LIGHT_OF)] {
+                    let _ = match of[r][p] {
+                        Some(n) => write!(t, " {}{}", name, n + 1),
+                        None => write!(t, " {}-", name),
+                    };
+                }
+            }
+            _ => return None,
+        },
+    }
+    Some(t)
 }
 
 // ---------------------------------------------------------------------------
@@ -605,5 +714,62 @@ mod tests {
         assert_eq!(hh_mm(0), (0, 0));
         assert_eq!(hh_mm(7 * 3600 + 30 * 60 + 59), (7, 30));
         assert_eq!(hh_mm(86_400 - 1), (23, 59));
+    }
+
+    // ---- plant info ----
+    #[test]
+    fn info_screen_lines() {
+        use crate::plant::Light;
+        assert_eq!(info_title(0, 1, PodState::Soaking).as_str(), "R1 P2  SOAKING");
+        let mut f = Faults::new();
+        f.set(FaultKind::NotWet, Some(1), true);
+        f.set(FaultKind::PeakHigh, Some(1), true);
+        f.set(FaultKind::NoFlow, Some(0), true); // another plant: not listed
+        let cfg = PlantCfg { water: 50, light_h: 12, ml_per_pct: POT_UNLEARNED };
+        let info = PodInfo {
+            idx: 1,
+            act: Some(42),
+            cfg,
+            light: Light::On { left_s: 5 * 3600 + 3 * 60 },
+            doses: 3,
+            max_doses: 15,
+            faults: &f,
+        };
+        let lines: [&str; 9] = [
+            "NOW 42%  TGT 50%",
+            "FAULTS: 2",
+            "3 NOT WET",
+            "3 PEAK HIGH",
+            "LT ON  5h03 LEFT",
+            "LIGHT 12H A DAY",
+            "RUN DOSES  3/15",
+            "POT  20mL/% DEF",
+            "IO HYG2 VLV2 LT2",
+        ];
+        assert_eq!(info_count(&info), lines.len());
+        for (i, want) in lines.iter().enumerate() {
+            assert_eq!(info_line(&info, i).unwrap().as_str(), *want, "line {i}");
+        }
+        assert!(info_line(&info, lines.len()).is_none());
+    }
+
+    #[test]
+    fn info_screen_without_pod_or_faults() {
+        let f = Faults::new();
+        let cfg = PlantCfg { water: 0, light_h: 0, ml_per_pct: 7 };
+        let info = PodInfo { idx: 5, act: None, cfg, light: Light::NoPod, doses: 0, max_doses: 15, faults: &f };
+        assert_eq!(info_line(&info, 0).unwrap().as_str(), "NOW --   TGT OFF");
+        assert_eq!(info_line(&info, 1).unwrap().as_str(), "FAULTS: NONE");
+        assert_eq!(info_line(&info, 3).unwrap().as_str(), "LIGHT OFF");
+        assert_eq!(info_line(&info, 5).unwrap().as_str(), "POT   7mL/% LRN");
+        assert_eq!(info_count(&info), 7);
+        for i in 0..info_count(&info) {
+            assert!(info_line(&info, i).unwrap().as_str().len() <= LCD_COLS);
+        }
+    }
+
+    #[test]
+    fn faults_list_ends_with_clear() {
+        assert_eq!(fault_line_text(FaultLine::Clear).as_str(), "> CLEAR FAULTS");
     }
 }

@@ -107,6 +107,7 @@ pub enum FaultLine {
     Active(FaultKind, Option<usize>),    // with its plant slot for per-pod faults
     InactiveHeader(usize),               // "INACTIVE: n"
     Inactive(FaultKind),
+    Clear,                               // last line: click clears every fault
 }
 
 /// Which faults are active. Per fault: one bit per plant slot (per-pod faults)
@@ -149,7 +150,22 @@ impl Faults {
 
     /// Does this plant slot have any per-pod fault? (FL on the main screen)
     pub fn pod_has_fault(&self, pod: usize) -> bool {
-        FAULT_KINDS.iter().any(|&k| k.per_pod() && self.is_active(k, Some(pod)))
+        self.pod_fault_count(pod) > 0
+    }
+
+    /// Active per-pod faults on this plant slot, most severe first
+    pub fn pod_faults(&self, pod: usize) -> impl Iterator<Item = FaultKind> + '_ {
+        FAULT_KINDS.iter().copied().filter(move |&k| k.per_pod() && self.is_active(k, Some(pod)))
+    }
+
+    pub fn pod_fault_count(&self, pod: usize) -> usize {
+        self.pod_faults(pod).count()
+    }
+
+    /// FAULTS > CLEAR FAULTS: every fault off. One whose cause is still there
+    /// (LOW WATER, NO SENSOR, NO CLOCK) comes back at its next check.
+    pub fn clear(&mut self) {
+        *self = Faults::new();
     }
 
     /// i-th active fault, most severe first
@@ -182,7 +198,7 @@ impl Faults {
     }
 
     /// i-th line of the FAULTS screen: "ACTIVE: n", the active faults,
-    /// "INACTIVE: n", then every fault that isn't active.
+    /// "INACTIVE: n", every fault that isn't active, then CLEAR FAULTS.
     pub fn line(&self, i: usize) -> Option<FaultLine> {
         let active = self.active_count();
         let inactive = self.inactive_iter().count();
@@ -192,13 +208,15 @@ impl Faults {
             self.active(i - 1).map(|(k, p)| FaultLine::Active(k, p))
         } else if i == active + 1 {
             Some(FaultLine::InactiveHeader(inactive))
+        } else if i == active + 2 + inactive {
+            Some(FaultLine::Clear)
         } else {
             self.inactive_iter().nth(i - active - 2).map(FaultLine::Inactive)
         }
     }
 
     pub fn line_count(&self) -> usize {
-        2 + self.active_count() + self.inactive_iter().count()
+        3 + self.active_count() + self.inactive_iter().count()
     }
 }
 
@@ -229,7 +247,7 @@ mod tests {
         assert_eq!(f.top(), None);
         assert_eq!(f.line(0), Some(FaultLine::ActiveHeader(0)));
         assert_eq!(f.line(1), Some(FaultLine::InactiveHeader(FAULT_KINDS.len())));
-        assert_eq!(f.line_count(), 2 + FAULT_KINDS.len());
+        assert_eq!(f.line_count(), 3 + FAULT_KINDS.len()); // + CLEAR FAULTS
     }
 
     #[test]
@@ -287,7 +305,8 @@ mod tests {
         assert_eq!(f.line(4), Some(FaultLine::Inactive(FaultKind::NoFlow)));
         // every fault appears exactly once, active or inactive
         let n = f.line_count();
-        assert_eq!(f.line(n - 1), Some(FaultLine::Inactive(FaultKind::NoClock)));
+        assert_eq!(f.line(n - 2), Some(FaultLine::Inactive(FaultKind::NoClock)));
+        assert_eq!(f.line(n - 1), Some(FaultLine::Clear));
         assert_eq!(f.line(n), None);
     }
 
@@ -297,5 +316,31 @@ mod tests {
         f.set(FaultKind::NoFlow, None, true);
         f.set(FaultKind::NoFlow, Some(PLANT_SLOTS), true);
         assert_eq!(f.active_count(), 0);
+    }
+
+    #[test]
+    fn clear_line_is_last_and_clears_everything() {
+        let mut f = Faults::new();
+        f.set(FaultKind::NotWet, Some(1), true);
+        f.set(FaultKind::LowWater, None, true);
+        assert_eq!(f.line(f.line_count() - 1), Some(FaultLine::Clear));
+        assert_eq!(f.line(f.line_count()), None);
+        f.clear();
+        assert_eq!(f.active_count(), 0);
+        assert_eq!(f.line(f.line_count() - 1), Some(FaultLine::Clear));
+    }
+
+    #[test]
+    fn pod_faults_lists_only_that_pod() {
+        let mut f = Faults::new();
+        f.set(FaultKind::PeakHigh, Some(2), true);
+        f.set(FaultKind::NoFlow, Some(2), true);
+        f.set(FaultKind::NotWet, Some(3), true);
+        f.set(FaultKind::LowWater, None, true);
+        assert_eq!(f.pod_fault_count(2), 2);
+        let mut it = f.pod_faults(2);
+        assert_eq!(it.next(), Some(FaultKind::NoFlow)); // most severe first
+        assert_eq!(it.next(), Some(FaultKind::PeakHigh));
+        assert_eq!(f.pod_fault_count(0), 0);
     }
 }

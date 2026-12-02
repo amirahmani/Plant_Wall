@@ -140,12 +140,21 @@ Screens (all text is built and unit-tested in plant_logic/src/display.rs):
                  WT watering    SK soaking in   LN pot learning
                  FL has a fault OF target OFF   -- pod not installed
                up/down (or left/right) = scroll through the plants,
-               click = PROFILE for this plant, hold 1 s = MENU
+               click = PLANT INFO for this plant, hold 1 s = MENU
+
+  PLANT INFO   line 1 "R1 P2  SOAKING" (plant, state spelled out), up/down
+               scrolls line 2: moisture and target, its faults (count, then
+               each one), grow light now, light hours, doses this run, pot
+               size, and which sensor / valve / light output it is wired to.
+               Click or left = back to the main screen.
 
   MENU (up/down to pick, click to select, left to go back, hold 1 s = main screen):
     PROFILE    pick a plant, then its water target (0-90 %, OFF) and light
                hours (0-24 h, OFF; new plants start at 12 h). Left/right moves
                between plant / water / light, up/down changes it. Saved at once.
+               On leaving, a changed plant below its target is watered on its
+               own right away (or joins the run going on).
+    WATER NOW  starts a watering run for every installed pod now
     RELEARN    re-reads all sensors and shows which pods are found (and learns the
                joystick center with P_FS_JOY_RESET = 1). With more than 3 sensors
                plugged in it then checks the full flow: pump at full power with 2
@@ -159,7 +168,9 @@ Screens (all text is built and unit-tested in plant_logic/src/display.rs):
     TIME       CLOCK (time of day, lost on power loss) and WATER (daily watering
                time, default 09:00, saved)
     FAULTS     every fault: active ones first, most severe first, then the
-               inactive ones (severities in plant_logic/src/faults.rs)
+               inactive ones (severities in plant_logic/src/faults.rs).
+               Last line "> CLEAR FAULTS": click clears them all (one whose
+               cause is still there comes back at its next check)
     MANUAL     every input (live raw value) and output (click toggles ON/OFF).
                Automatic watering, lights and the LED pause while it is open;
                everything is switched off when leaving. The pump turns itself
@@ -308,15 +319,16 @@ const _: () = assert!(P_FS_JOY_RESET <= 1, "P_FS_JOY_RESET must be 0 (off) or 1 
 // Menu / screens
 // ---------------------------------------------------------------
 
-const MENU: [&str; 8] = ["PROFILE", "RELEARN", "CALIBRATE", "TIME", "FAULTS", "MANUAL", "SYS CHECK", "EXIT"];
+const MENU: [&str; 9] = ["PROFILE", "WATER NOW", "RELEARN", "CALIBRATE", "TIME", "FAULTS", "MANUAL", "SYS CHECK", "EXIT"];
 const MENU_PROFILE: usize = 0;
-const MENU_RELEARN: usize = 1;
-const MENU_CALIBRATE: usize = 2;
-const MENU_TIME: usize = 3;
-const MENU_FAULTS: usize = 4;
-const MENU_MANUAL: usize = 5;
-const MENU_SYSCHECK: usize = 6;
-// MENU[7] = EXIT: any other item goes back to the main screen
+const MENU_WATER_NOW: usize = 1;
+const MENU_RELEARN: usize = 2;
+const MENU_CALIBRATE: usize = 3;
+const MENU_TIME: usize = 4;
+const MENU_FAULTS: usize = 5;
+const MENU_MANUAL: usize = 6;
+const MENU_SYSCHECK: usize = 7;
+// MENU[8] = EXIT: any other item goes back to the main screen
 
 // LCD columns on the CALIBRATE screen ("R1P1 1.1V LOW HI")
 const CAL_NAME_COL: u8 = 0;
@@ -365,6 +377,7 @@ enum Sys {
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
     Browse,
+    Info { idx: usize, line: usize }, // PLANT INFO: line = detail shown on LCD line 2
     Menu(usize),
     Profile { idx: usize, field: PField },
     Relearn { reads: u32, start_n: u32 }, // waiting for a fresh sensor reading + joystick samples
@@ -402,6 +415,7 @@ impl Mode {
             Mode::Learning => 14,
             Mode::LearnResult => 15,
             Mode::FlowCheck { .. } => 16,
+            Mode::Info { .. } => 17,
         }
     }
 }
@@ -476,6 +490,37 @@ fn manual_value(item: ManualItem, io: &ManualIo) -> ManualValue {
 /// Save every setting (one flash record). The byte layout is in plant_logic::packing.
 fn save_all(store: &mut Store, settings: &Settings) -> bool {
     store.save(&settings.to_payload())
+}
+
+/// Plant slot `idx` right now: moisture (None = no pod) and its state
+/// (main screen and PLANT INFO). `learning_idx` = pod being pot-learned.
+fn plant_now(
+    idx: usize,
+    hygro_ok: &[bool; SENSORS],
+    moisture: &[u8; SENSORS],
+    target: u8,
+    water: &Water,
+    run: &Run,
+    learning_idx: Option<usize>,
+    faults: &Faults,
+) -> (Option<u8>, PodState) {
+    let (r, p) = row_plant(idx);
+    let installed = plant_pod_installed(r, p, hygro_ok);
+    let act = match SENSOR_OF[r][p] {
+        Some(s) if installed => Some(moisture[s]),
+        _ => None,
+    };
+    let state = pod_state(
+        idx,
+        installed,
+        target,
+        act.unwrap_or(0),
+        water,
+        run.is_soaking(idx),
+        learning_idx == Some(idx),
+        faults.pod_has_fault(idx),
+    );
+    (act, state)
 }
 
 
@@ -637,6 +682,8 @@ fn main() -> ! {
         let mut flow_result: Option<Option<f32>> = None; // for the result screen (None = not run)
         let mut last_dose_ml: f32 = 0.0; // last PID output, for the trace
         let mut water_run_due = false;
+        let mut profile_changed: u8 = 0; // plant slots changed in PROFILE (bit per slot), checked on leaving it
+        let mut water_pods: u8 = 0; // plant slots to water now (PROFILE change while below target)
         let mut next_water_s: u32 = 0; // fallback schedule while the clock isn't set
 
         // Pot learning (RELEARN > pick a plant); Some while running and on its result screen
@@ -734,7 +781,7 @@ fn main() -> ! {
 
             if long_press {
                 mode = match mode {
-                    Mode::Browse => Mode::Menu(0),
+                    Mode::Browse | Mode::Info { .. } => Mode::Menu(0),
                     Mode::SysCheck { .. } | Mode::Manual { .. } => {
                         // Abort / leave: everything off (the 1 s task puts the lights back on schedule)
                         pump.set_low();
@@ -779,8 +826,25 @@ fn main() -> ! {
             if click {
                 msg = None;
                 mode = match mode {
-                    // Main screen: edit this plant
-                    Mode::Browse => Mode::Profile { idx: sel_idx, field: PField::Water },
+                    // Main screen: PLANT INFO for this plant (PROFILE is in the menu)
+                    Mode::Browse => Mode::Info { idx: sel_idx, line: 0 },
+                    Mode::Info { idx, .. } => {
+                        sel_idx = idx;
+                        Mode::Browse
+                    }
+
+                    Mode::Menu(MENU_WATER_NOW) => {
+                        if !pump_free {
+                            msg = Some("BUSY: WATERING");
+                            Mode::Menu(MENU_WATER_NOW)
+                        } else if moisture_reads == 0 {
+                            msg = Some("NO READING YET");
+                            Mode::Menu(MENU_WATER_NOW)
+                        } else {
+                            water_run_due = true; // starts on the next watering step
+                            Mode::Browse
+                        }
+                    }
 
                     Mode::Menu(MENU_PROFILE) => Mode::Profile { idx: sel_idx, field: PField::Plant },
                     Mode::Profile { idx, .. } => {
@@ -866,7 +930,16 @@ fn main() -> ! {
                     }
 
                     Mode::Menu(MENU_FAULTS) => Mode::Faults { top: 0 },
-                    Mode::Faults { top } => Mode::Faults { top },
+                    Mode::Faults { top } => {
+                        // CLEAR FAULTS is the last line: click while it shows clears them all
+                        let last_top = faults.line_count().saturating_sub(2);
+                        if top >= last_top {
+                            faults.clear();
+                            Mode::Faults { top: 0 }
+                        } else {
+                            Mode::Faults { top }
+                        }
+                    }
 
                     Mode::Menu(MENU_MANUAL) => {
                         if pump_free {
@@ -1006,6 +1079,27 @@ fn main() -> ! {
                         Dir::Down | Dir::Right => sel_idx = next_plant(sel_idx),
                         Dir::Center => {}
                     },
+                    Mode::Info { idx, line } => {
+                        let info_lines = info_count(&PodInfo {
+                            idx,
+                            act: None,
+                            cfg: *settings.plant(idx),
+                            light: Light::Off,
+                            doses: 0,
+                            max_doses: P_MAX_CYCLES,
+                            faults: &faults,
+                        });
+                        let line = line.min(info_lines - 1);
+                        mode = match dir {
+                            Dir::Up => Mode::Info { idx, line: line.saturating_sub(1) },
+                            Dir::Down => Mode::Info { idx, line: (line + 1).min(info_lines - 1) },
+                            Dir::Left => {
+                                sel_idx = idx;
+                                Mode::Browse
+                            }
+                            _ => mode,
+                        };
+                    }
                     Mode::Menu(item) => {
                         mode = match dir {
                             Dir::Up => Mode::Menu((item + MENU.len() - 1) % MENU.len()),
@@ -1046,6 +1140,7 @@ fn main() -> ! {
                         if *settings.plant(idx) != before {
                             save_failed = !save_all(&mut store, &settings);
                             skip_overrun = true; // rare 1-2 s sector erase is expected, not a fault
+                            profile_changed |= 1 << idx;
                         }
                     }
                     Mode::RelearnResult if dir == Dir::Left => mode = Mode::Menu(MENU_RELEARN),
@@ -1141,6 +1236,25 @@ fn main() -> ! {
                     _ => {} // Relearn / Learning / SysCheck in progress: stick does nothing
                 }
                 redraw = true;
+            }
+
+            // PROFILE left (any way out): a changed plant that is below its new
+            // target gets watered right away, on its own
+            if profile_changed != 0 && !matches!(mode, Mode::Profile { .. }) {
+                for i in 0..PLANT_SLOTS {
+                    if profile_changed & (1 << i) != 0 {
+                        let (r, p) = row_plant(i);
+                        let target = settings.plant(i).water;
+                        let below = match SENSOR_OF[r][p] {
+                            Some(s) if plant_pod_installed(r, p, &hygro_ok) => moisture[s] < target,
+                            _ => false,
+                        };
+                        if below {
+                            water_pods |= 1 << i;
+                        }
+                    }
+                }
+                profile_changed = 0;
             }
 
             // -----------------------
@@ -1298,6 +1412,14 @@ fn main() -> ! {
                                 MainTop::Header => show!(lcd, delay, 0, MAIN_HEADER),
                             }
                         }
+                        Mode::Info { idx, .. } => {
+                            let cfg = *settings.plant(idx);
+                            let learning_idx = learn.filter(|l| !l.done()).map(|l| l.idx);
+                            let (_, state) =
+                                plant_now(idx, &hygro_ok, &moisture, cfg.water, &water, &run, learning_idx, &faults);
+                            let (r, p) = row_plant(idx);
+                            show!(lcd, delay, 0, info_title(r, p, state).as_str());
+                        }
                         Mode::Menu(_) => {
                             if clock_set {
                                 let (h, m) = hh_mm(tod);
@@ -1402,23 +1524,32 @@ fn main() -> ! {
                         // The selected plant: moisture now, target, state
                         let (r, p) = row_plant(sel_idx);
                         let cfg = *settings.plant(sel_idx);
-                        let installed = plant_pod_installed(r, p, &hygro_ok);
-                        let act = match SENSOR_OF[r][p] {
-                            Some(s) if installed => Some(moisture[s]),
-                            _ => None,
-                        };
-                        let learning_here = learning && learn.map_or(false, |l| l.idx == sel_idx);
-                        let state = pod_state(
-                            sel_idx,
-                            installed,
-                            cfg.water,
-                            act.unwrap_or(0),
-                            &water,
-                            run.is_soaking(sel_idx),
-                            learning_here,
-                            faults.pod_has_fault(sel_idx),
-                        );
+                        let learning_idx = learn.filter(|l| !l.done()).map(|l| l.idx);
+                        let (act, state) =
+                            plant_now(sel_idx, &hygro_ok, &moisture, cfg.water, &water, &run, learning_idx, &faults);
                         show!(lcd, delay, 1, main_text(r, p, act, cfg.water, state).as_str());
+                    }
+                    Mode::Info { idx, line } => {
+                        let cfg = *settings.plant(idx);
+                        let learning_idx = learn.filter(|l| !l.done()).map(|l| l.idx);
+                        let (act, _) = plant_now(idx, &hygro_ok, &moisture, cfg.water, &water, &run, learning_idx, &faults);
+                        let (r, p) = row_plant(idx);
+                        let (now, start) = light_clock(clock_set.then_some(tod), seconds, settings.water_time);
+                        let info = PodInfo {
+                            idx,
+                            act,
+                            cfg,
+                            light: light_state(plant_pod_installed(r, p, &hygro_ok), now, start, cfg.light_h),
+                            doses: run.cycles[idx],
+                            max_doses: P_MAX_CYCLES,
+                            faults: &faults,
+                        };
+                        // (faults can clear while it is open: stay inside the list)
+                        let line = line.min(info_count(&info) - 1);
+                        match info_line(&info, line) {
+                            Some(t) => show!(lcd, delay, 1, t.as_str()),
+                            None => show!(lcd, delay, 1, ""),
+                        }
                     }
                     Mode::Menu(item) => {
                         let text = msg.unwrap_or(MENU[item]);
@@ -1554,12 +1685,36 @@ fn main() -> ! {
                     }
                 }
 
+                // A pod changed in PROFILE joins a run already going on
+                if water_pods != 0 && water != Water::Standby && !auto_paused {
+                    for i in 0..PLANT_SLOTS {
+                        if water_pods & (1 << i) != 0 {
+                            run.add(i, &hygro_ok);
+                        }
+                    }
+                    water_pods = 0;
+                }
+
                 water = match water {
                     // ---------- STANDBY: wait for the next watering run ----------
                     Water::Standby => {
-                        if water_run_due && moisture_reads > 0 && !auto_paused {
-                            water_run_due = false;
+                        let start = if moisture_reads == 0 || auto_paused {
+                            false
+                        } else if water_run_due {
+                            // daily run, or MENU > WATER NOW: every installed pod
                             run.start(&hygro_ok);
+                            true
+                        } else if water_pods != 0 {
+                            // PROFILE change: only those pods
+                            let pods = water_pods;
+                            run.start_only(&hygro_ok, |i| pods & (1 << i) != 0);
+                            true
+                        } else {
+                            false
+                        };
+                        if start {
+                            water_run_due = false;
+                            water_pods = 0;
                             if settings.full_flow_lpm().is_none() {
                                 run.first_for_flow_learning() // learn the full flow on a preferred pod
                             } else {
@@ -1828,7 +1983,7 @@ fn main() -> ! {
                 flow_lpm = pulses as f32 / P_FLOW_PULSES_PER_L * 60.0; // 1 s window
 
                 // Screens with a clock, live faults or moisture: keep them current
-                if matches!(mode, Mode::Browse | Mode::Menu(_) | Mode::TimeMenu { .. } | Mode::Faults { .. }) {
+                if matches!(mode, Mode::Browse | Mode::Info { .. } | Mode::Menu(_) | Mode::TimeMenu { .. } | Mode::Faults { .. }) {
                     redraw = true;
                 }
 

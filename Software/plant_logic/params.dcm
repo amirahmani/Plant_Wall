@@ -170,9 +170,9 @@ FESTWERT P_DEADBAND_PCT
 END
 
 FESTWERT P_MAX_CYCLES
-   LANGNAME "Max doses per pod per run"
+   LANGNAME "Max doses per pod per run (then NOT WET)"
    EINHEIT_W "-"
-   WERT 5
+   WERT 15
 END
 
 FESTWERT P_PRECONTROL_MS

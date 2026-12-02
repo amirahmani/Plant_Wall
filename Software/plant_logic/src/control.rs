@@ -9,7 +9,8 @@
 //!
 //! ```text
 //!   STANDBY      no run, waiting for the next watering time
-//!      |  run due: every installed pod -> READY
+//!      |  run due: every installed pod -> READY (MENU > WATER NOW starts one too;
+//!      |  a PROFILE change starts one for just that pod if it is below target)
 //!      v
 //!   EVALUATE     (one 100 ms step) next READY pod, round robin after the last one:
 //!      |         PID: target vs current moisture -> dose in mL
@@ -170,11 +171,27 @@ impl Run {
 
     /// New run: every installed pod is READY, with a fresh PID
     pub fn start(&mut self, hygro_ok: &[bool; SENSORS]) {
+        self.start_only(hygro_ok, |_| true);
+    }
+
+    /// New run with only the installed pods that `only(i)` picks
+    /// (a PROFILE change waters just that pod)
+    pub fn start_only(&mut self, hygro_ok: &[bool; SENSORS], only: impl Fn(usize) -> bool) {
         *self = Run::new();
         for i in 0..PLANT_SLOTS {
-            if sensor_valve(i, hygro_ok).is_some() {
+            if only(i) && sensor_valve(i, hygro_ok).is_some() {
                 self.pods[i] = PodRun::Ready;
             }
+        }
+    }
+
+    /// Join a pod to the run going on now (READY, fresh PID and doses).
+    /// A pod already READY or soaking stays as it is.
+    pub fn add(&mut self, idx: usize, hygro_ok: &[bool; SENSORS]) {
+        if self.pods[idx] == PodRun::Out && sensor_valve(idx, hygro_ok).is_some() {
+            self.pods[idx] = PodRun::Ready;
+            self.cycles[idx] = 0;
+            self.pids[idx] = Pid::new();
         }
     }
 
@@ -309,6 +326,20 @@ impl PodState {
             PodState::Off => "OF",
             PodState::Low => "LO",
             PodState::Ok => "OK",
+        }
+    }
+
+    /// Spelled out, for the plant info screen (10 characters at most)
+    pub fn long_text(self) -> &'static str {
+        match self {
+            PodState::Missing => "NO POD",
+            PodState::Learning => "LEARNING",
+            PodState::Watering => "WATERING",
+            PodState::Soaking => "SOAKING",
+            PodState::Fault => "HAS FAULT",
+            PodState::Off => "TARGET OFF",
+            PodState::Low => "BELOW TGT",
+            PodState::Ok => "AT TARGET",
         }
     }
 }
@@ -624,5 +655,39 @@ mod tests {
         run.start(&[true; SENSORS]);
         assert_eq!(run.cycles, [0; PLANT_SLOTS]);
         assert_eq!(run.pids[3], Pid::new());
+    }
+
+    #[test]
+    fn single_pod_run_waters_only_that_pod() {
+        let mut run = Run::new();
+        run.start_only(&[true; SENSORS], |i| i == 4);
+        assert_eq!(run.next(0), Water::Evaluate { idx: 4 });
+        run.pods[4] = PodRun::Out;
+        assert_eq!(run.next(0), Water::Standby);
+    }
+
+    #[test]
+    fn pod_joins_a_running_run_fresh() {
+        let mut run = Run::new();
+        run.start_only(&[true; SENSORS], |i| i == 0);
+        run.cycles[2] = 3;
+        run.add(2, &[true; SENSORS]);
+        assert_eq!(run.pods[2], PodRun::Ready);
+        assert_eq!(run.cycles[2], 0);
+        // a soaking pod is left alone
+        run.pods[0] = PodRun::Soak(Soak::new(0, 0));
+        run.add(0, &[true; SENSORS]);
+        assert!(run.is_soaking(0));
+        // no pod there: stays out
+        run.add(5, &[false; SENSORS]);
+        assert_eq!(run.pods[5], PodRun::Out);
+    }
+
+    #[test]
+    fn long_state_names_fit_the_info_screen() {
+        use PodState::*;
+        for st in [Missing, Learning, Watering, Soaking, Fault, Off, Low, Ok] {
+            assert!(st.long_text().len() <= 10, "{:?}", st);
+        }
     }
 }
